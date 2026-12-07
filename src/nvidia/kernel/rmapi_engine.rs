@@ -5332,7 +5332,16 @@ impl LiveEnginePool {
             }
             // NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS (`_nv057451rm` -> `_nv017531rm`, 32 bytes)
             0x2080_1819 if params.len() >= 32 => {
-                use nv_rs_core::gpu::pcie_bif::{pex_util_counter_reg, pex_util_decode_counter};
+                use nv_rs_core::gpu::pcie_bif::{
+                    PEX_UTIL_CLEAR_REG, PEX_UTIL_ENABLE_BIT, pex_util_counter_reg,
+                    pex_util_decode_counter,
+                };
+                // Lazily enable hardware PEX utilization counters (bit 0 of BAR0[0x88a44])
+                // on pre-GSP GV100 where PMU LPWR/PEX does not initialize NV_XVE_PEX_UTIL.
+                let ctrl = eng.rd32(u64::from(PEX_UTIL_CLEAR_REG));
+                if ctrl != u32::MAX && (ctrl >> 20) != 0xbad && (ctrl & PEX_UTIL_ENABLE_BIT) == 0 {
+                    eng.wr32(u64::from(PEX_UTIL_CLEAR_REG), ctrl | PEX_UTIL_ENABLE_BIT);
+                }
                 let mask = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
                 let mut i = 0usize;
                 while i < 7 {

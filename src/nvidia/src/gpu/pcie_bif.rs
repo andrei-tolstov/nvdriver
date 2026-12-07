@@ -285,6 +285,9 @@ impl PcieBifState {
 
 /// GV100/pre-GSP `NV_XVE` PEX utilization counter clear/control register (`_nv017147rm`).
 pub const PEX_UTIL_CLEAR_REG: u32 = 0x0008_8a44;
+/// Global enable bit (bit 0) in `BAR0[0x88a44]` (`NV_XVE_PEX_UTIL_CTRL`) required for
+/// hardware counters `0x88a48..0x88a64` to accumulate on pre-GSP GV100.
+pub const PEX_UTIL_ENABLE_BIT: u32 = 0x0000_0001;
 
 /// Maps `NV2080_CTRL_BUS_PEX_UTIL_COUNTER_*` bit index (`0..7`) to `(bar0_offset, scale_1000)`.
 /// Derived directly from stock 580.178.04 `_nv017531rm` (`bifGetPexUtilCounters`).
@@ -675,5 +678,7 @@ mod tests {
         assert_eq!(pex_util_clear_bits(0x40), 0x80);
         assert_eq!(pex_util_clear_bits(0x7f), 0xfe);
         assert_eq!(pex_util_clear_bits(0xff00), 0);
+        assert_eq!(PEX_UTIL_ENABLE_BIT, 0x01);
+        assert_eq!(PEX_UTIL_ENABLE_BIT & pex_util_clear_bits(0x7f), 0);
     }
 }
