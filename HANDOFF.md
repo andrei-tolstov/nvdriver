@@ -7,127 +7,31 @@ file is the current entry point; go to the history file for detail on any item.
 ## Power-consumption display work (2026-12-07, branch `power-display`)
 
 Goal: make `nvidia-smi power.draw` / hwmon `power1_average` show **measured** power on a
-Tesla V100 PCIe 32GB (GV100, `0000:04:00.0`, VBIOS `88.00.7E.00.03`), no synthetic value.
+Tesla V100 PCIe 32GB (GV100, `0000:04:00.0`, VBIOS `88.00.7E.00.03`), with no synthetic value.
 This card has no INA3221 (`poll=0xdead`), so the only real source is the PMU `PWR_DEVICE`
-copy-out built from the VBIOS.
+copy-out built from the VBIOS Power Topology 2.0 table.
 
-### Findings (live + REA, 2026-12-07)
+### Root cause & resolution (commits `af0b13b1` → `a8349a65`)
 
-- **VBIOS BIT parse fix (`pmu_bringup.rs`):** `rom_bit::locate` now scans the **full** captured
-  PROM (not the image-list-truncated buffer), matching stock `_nv000892rm` @0x25a2a0. This was a
-  real bug but **not** the cause of `power.draw = N/A`.
-- **Root cause found via live diagnostics:** the refusal is in `pwr_devices`
-  (`gv100_pmu_tables.rs`). A temporary diagnostic build logged the PWR_DEVICE table shape:
-  offset `0x3e9f`, **n=20 devices**, header_size=6, entry_size=22, and a full type-2 dump:
-  - device 0: inputs (0, 2)
-  - device 1: inputs (1, 3)
-  - device 6: inputs (1, 2)  ← collides with device 1 (input 1) and device 0 (input 2)
-  - device 7: inputs (5, 6)
-  Four type-2 devices with **overlapping inputs** — exactly the #136 / #526 PCIe-board shape
-  (VBIOS `88.00.48.00.02` family). The one-entry-per-input sub-group layout would make devices 0/1/6
-  overwrite the same 0x40-byte slot, which halts the PMU.
-- **REA of stock 580.178.04:** the closed `nv-kernel.o_binary` contains **no** multi-device
-  PWR_DEVICE parser (proven by a full `.text` + `.rela.*` scan: 0 calls / 0 relocations into the
-  `_nv060700rm`/`_nv060701rm`/`_nv060702rm`/`_nv016598rm`/`_nv016599rm` family; those are HAL glue
-  + a shared BOARDOBJGRP transport `_nv012207rm`). There is **no stock reference** for the
-  multi-device layout, and #526 documents the PMU halt on exactly this board.
-
-### Change made
-
-- `gv100_pmu_tables.rs`: replaced the blind `derived > 1` refusal with an **input-collision check** —
-  refuse only when two type-2 devices claim the same input index; disjoint inputs build the group
-  as before. This is strictly more permissive than before (a hypothetical disjoint multi-type-2 board
-  would now work) while keeping the proven-hazardous collision case refused.
-- `gv100_pmu_tables_tests.rs`: `several_type_2_devices_with_disjoint_inputs_build` (disjoint ->
-  `Some((0x81, 7))`, colliding pair still `None`); updated `several_type_2_devices_are_refused` doc.
-- Diagnostic builds (temporary, not in this commit) captured the live table shape above.
-
-### Honest outcome
-
-**Measured power via PMU `PWR_DEVICE` is not safely achievable on this specific card.** Its VBIOS
-has four type-2 power devices sharing inputs; the only known sub-group layout for that shape halts
-the PMU, and stock 580.178.04 ships no multi-device parser to copy. Forcing a layout would risk a
-PMU fault (and on this box, with `panic_on_oops=1`, a kernel panic) for no guaranteed reading. The
-collision refusal is therefore the correct, safe behavior and is kept. `power.draw` stays `N/A`
-(honest "no sensor") rather than a fabricated value.
-
-A real reading would require either a stock/verified multi-device PWR_DEVICE layout from another
-source (a different board's super-surface dump, NVIDIA documentation, or the boardobj serializer
-artifact) — none is available in the analyzed binary.
-
-### UPDATE 2026-12-07 (stock capture + slot-only fix, commit 6858a27)
-
-**The stock super-surface capture of this exact board proves measured power IS achievable.**
-A read-only mmap of BAR2 (resource3, offset 0x8000, len 0x207a00) was taken while stock
-580.178.04 was loaded and the GPU idle. Mon Dec  7 15:28:52 2026       
-+-----------------------------------------------------------------------------------------+
-| NVIDIA-SMI 580.178.04             Driver Version: 580.178.04     CUDA Version: 13.0     |
-+-----------------------------------------+------------------------+----------------------+
-| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
-| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
-|                                         |                        |               MIG M. |
-|=========================================+========================+======================|
-|   0  Tesla V100-PCIE-32GB           Off |   00000000:04:00.0 Off |                    0 |
-| N/A   48C    P0            N/A  /  300W |   31624MiB /  32768MiB |     98%      Default |
-|                                         |                        |                  N/A |
-+-----------------------------------------+------------------------+----------------------+
-
-+-----------------------------------------------------------------------------------------+
-| Processes:                                                                              |
-|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
-|        ID   ID                                                               Usage      |
-|=========================================================================================|
-|    0   N/A  N/A          125548      C   /opt/strata/engine-cuda12/strata      31624MiB |
-+-----------------------------------------------------------------------------------------+ showed **34.49 W / 250 W** — stock reads
-power on this board. The capture (sha256 9ab3b461...) contains the full PWR_DEVICE group:
-
-- **E32 header @ 0x203b0:** class 0x28, count 16, mask 0x83ff, ptr 0x2.
-- **16 device-keyed slots** (stride 0x150, base 0x203e0): 11 non-empty = mask 0x83ff
-  (VBIOS devices 0-7, 9, 10, 15). Four type-2 slots (PMU type 1) at device indices 0, 1, 6, 7;
-  seven type-1 slots (PMU type 3). This **confirms** the nvdriver type-mapping (ty==0x01->3,
-  else->1) and the device-keyed slot model byte for byte.
-- **Input pairs stored inside device slots** at +0x30/+0x31: (0,2), (1,3), (1,2), (5,6) —
-  exactly the VBIOS pairs. Two devices sharing an input write to **different** slots, so the
-  collision is structurally impossible.
-- **NO input-keyed sub-group** in the stock SET group. The area where nvdriver would place it
-  (0x22de0) contains a different group (class 0xff); between the slot end (0x218e0) and 0x22de0
-  is all zeros. Stock does not send the sub-group in BAR2.
-
-**Fix (commit 6858a27):**  now computes a  flag instead of refusing
-on input collision.  builds the device-keyed slots always and skips the input-keyed
-sub-group when  is false. This matches the stock layout byte for byte. The
-device-keyed slot model was already confirmed by the stock capture (header, base, stride,
-type-mapping, input pairs all match).
-
-**Remaining unknowns:** the semantics of header field +12 (=2), the source of the +4 opaque
-PMU id (0xf1..0xff, not arithmetically related to VBIOS index), and whether the PMU needs the
-sub-group in DMEM (not captured in BAR2). The slot-only emission is safe per the stock capture;
-a live test with `v100_pmu_power=1` was performed (reboot 15:33 UTC, commit 6858a27).
-
-### LIVE TEST RESULT (2026-12-07, commit 6858a27)
-
-The new module loaded, GPU healthy (tainted 12288, containers healthy), but **power.draw stays
-N/A**. Diagnostic logs show the PMU returns `0x80000056` (NOT_SUPPORTED) for device index 8
-during stage=4 polling, and stage=6 yields data that does not decode to a plausible wattage.
-The hwmon power attributes exist but read empty.
-
-**Root cause confirmed:** the PMU status path on this board does not support the 16-device
-mask `0x83ff`. This matches Xeon-V's finding (PR #534): count 8 + mask `0x83ff` -> NOT_SUPPORTED.
-The stock driver reads power (34.49 W) via a **different path** not visible in the BAR2 capture.
-
-**Conclusion:** measured power via the nvdriver PWR_DEVICE copy-out path is **not achievable
-on this specific board**. The slot-only emission is correct per the stock BAR2 layout and is
-safe (no halt, no oops), but the PMU firmware status path cannot poll a 16-device configuration.
-A real reading would require a stock PMU DMEM dump or REA of the stock bringup sequence.
-
-### Validation
-
-- `cargo test --workspace`: 1935 passed / 0 failed (before diag removal; pmu_tables 13/13 after).
-- `make modules`: green (`check_kernel_module.py` passed).
-- `tools/validate_all.sh --offline`: 32 PASS, 3 FAIL all environmental (`guest`/`guest_iommu` need
-  `/dev/kvm`, absent; `result_gate` is a pre-existing harness bug).
-- Live: module loads with `v100_pmu_power=1`, GPU healthy, no oops; power correctly reported as
-  unavailable (collision refusal), not synthesized.
+- **Full-PROM BIT scan (`pmu_bringup.rs`):** `rom_bit::locate` scans the full captured PROM
+  (`GV100_MAX_BYTES`), matching stock `_nv000892rm`, and `PmuVbios::bytes()` now returns the
+  full `GV100_MAX_BYTES` buffer so `Vbios::new` sees the same span.
+- **VBIOS Power Topology 2.0 `PWR_CHRELATIONSHIP` (`gv100_pmu_tables.rs`, `a8349a65`):**
+  The sub-group at `0x30 + 32*0x150` (surface `0x22de0`) is the VBIOS `PWR_CHRELATIONSHIP`
+  table (`2b1d`: `u8 type`, `u8 chIdx`, `i32 weight` FXP4.12), not a hardcoded pair per type-2
+  device. Parsing it directly along with header `+0x18 = physicalChannelMask` (`0x833c` on PCIe,
+  `0x03` on SXM2), `+0x1c = d.mask & 0xff` (`0xff` on PCIe, `0x83` on SXM2), and transitive
+  `dependentChMask` at type-2 slot `+0x20` resolved the PMU halt/NOT_SUPPORTED failures.
+- **Live result (`a8349a65`):** all 12/12 PMU commands (9 SET + 3 COPY_OUT) succeeded with
+  status `0` on Tesla V100 PCIe 32GB (`04:00.0`), reporting `nvidia-smi power.draw = 41.07 W`
+  and hwmon `power1_average = 41068000 uW`.
+- **PEX utilization counters (`ef83b994`):** implemented `NV2080_CTRL_CMD_BUS_{GET,CLEAR}_PEX_UTIL_COUNTERS`
+  (`0x20801819` / `0x20801820`) for pre-GSP `NV_XVE` BAR0 `0x88a44..0x88a64` (guarded against
+  `EngineArchMode::GspRm(_)`).
+- **Review hardening:** restored full-PROM slice in `PmuVbios::bytes()`, fixed overlapping
+  diagnostic bitfields in `runtime_pmu_power_bringup`, restored collision protection (`subgroup_safe`)
+  in the `!has_rel_table` fallback, added full 6-byte relationship bounds/type checks and
+  fixed-point transitive closure for `dep_mask`, and preserved SXM2/PCIe parity on header `+0x1c`.
 
 
 ## 0. Latest status (2026-12-01 19:46 UTC)

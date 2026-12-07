@@ -3897,8 +3897,15 @@ struct PmuVbios {
 #[cfg(not(nv_rs_edu_guest))]
 impl PmuVbios {
     fn bytes(&self) -> &[u8] {
-        // Exclusively owned and at least GV100_MAX_BYTES >= len long.
-        unsafe { core::slice::from_raw_parts(self.image.pointer.cast::<u8>().as_ptr(), self.len) }
+        // Exclusively owned and GV100_MAX_BYTES long. Return the full captured PROM
+        // (matching `rom_bit::locate(buf, 0)`), not the PDE-truncated `self.len`, so
+        // BIT 'P' tokens or tables past the last PDE entry remain readable by `Vbios::new`.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.image.pointer.cast::<u8>().as_ptr(),
+                rom::GV100_MAX_BYTES,
+            )
+        }
     }
 }
 
@@ -4181,18 +4188,17 @@ fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
         captured.base,
         captured.expansion,
     ) else {
-        // Diagnostics: packed len + BIT header fields (header_size, token_size, token
-        // count) in `a`; base/expansion summary in `b`. Tells a truncated image, a
-        // misaligned catalog, or a version-1 'P' token apart on the next stage=2.
+        // Diagnostics: non-overlapping BIT header fields (header_size, token_size,
+        // token_count, 'P' token version) in `a`; PDE image-list len + base flag in `b`.
         let img = captured.bytes();
         let b = captured.bit as usize;
         let hdr = |i: usize| img.get(b + i).copied().unwrap_or(0) as u32;
-        let packed = (captured.len as u32).min(0xff_ffff) |
-            (hdr(8) << 24) |
-            (hdr(9) << 16) |
-            (hdr(10) << 8);
-        let summary = captured.base.min(0x0fff_ffff) |
-            (captured.p_version.min(0xf) << 28);
+        let packed = (hdr(8) << 24)
+            | (hdr(9) << 16)
+            | (hdr(10) << 8)
+            | (captured.p_version & 0xff);
+        let summary = (captured.len as u32).min(0x0fff_ffff)
+            | (u32::from(captured.base != 0) << 28);
         unsafe { nv_rs_pmu_power_log(gpu_id, 2, 0xffff, packed, summary) };
         return;
     };

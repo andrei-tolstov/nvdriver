@@ -330,11 +330,10 @@ fn pwr_device_header_count_is_derived_from_the_table() {
     assert_eq!(hdr[8..12], 0x8081u32.to_le_bytes());
 }
 
-/// The #136 PCIe board: four type-2 devices sharing inputs 1 and 2. Two of them collide
-/// (device 6 re-uses input 1, already claimed by device 1). The stock 580.178.04 capture
-/// of this board shows the device-keyed slots WITHOUT the input-keyed sub-group, so we
-/// build the slots (each device owns its own slot; the input pair lives at +0x30/+0x31)
-/// and skip the sub-group entirely. The SET group and copy-out shape therefore build.
+/// The #136 PCIe board without a trailing `PWR_CHRELATIONSHIP` table: four type-2 devices
+/// sharing inputs 1 and 2. Because the fallback sub-group is input-keyed and would collide,
+/// we build the device-keyed slots and emit an empty sub-group header (count=0, mask=0)
+/// with no colliding entries.
 #[test]
 fn several_type_2_devices_with_colliding_inputs_build_slots_only() {
     let rom = rom_with_pwr_devices(
@@ -345,14 +344,27 @@ fn several_type_2_devices_with_colliding_inputs_build_slots_only() {
     assert!(pwr_device_header(&rom).is_some());
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     // mask covers all four type-2 devices (0,1,6,7) plus the type-1 devices (2,3,4,5,8,9,15).
-    // types: 2,2,1,1,1,1,2,2,1,1,0,0,0,0,0,1 -> mask bits 0-9 and 15 = 0x83FF.
-    assert_eq!(pwr_device_status_shape(&vb), Some((0x83FF, 7)));
+    // types: 2,2,1,1,1,1,2,2,1,1,0,0,0,0,0,1 -> mask bits 0-9 and 15 = 0x83FF; sub-group skipped -> top 0.
+    assert_eq!(pwr_device_status_shape(&vb), Some((0x83FF, 0)));
+
+    let index = GROUPS.iter().position(|g| g.class == 0x28).unwrap();
+    let mut buf = vec![0u8; GROUPS[index].region as usize];
+    emit(&vb, index, &mut |at, b| buf[at as usize] = b).expect("emit ok");
+    let sub = 0x30 + 32 * 0x150;
+    assert_eq!(
+        u32::from_le_bytes(buf[sub..sub + 4].try_into().unwrap()),
+        0x00ff_ff01
+    );
+    assert_eq!(u16::from_le_bytes([buf[sub + 4], buf[sub + 5]]), 0);
+    assert_eq!(
+        u32::from_le_bytes(buf[sub + 8..sub + 12].try_into().unwrap()),
+        0
+    );
+    assert!(buf[sub + 0x10..].iter().all(|&b| b == 0));
 }
 
 /// Several type-2 devices whose inputs are disjoint build fine: each input maps to its own
-/// sub-group slot, so no entry is overwritten. This is the safe multi-device case (REA:
-/// stock has no multi-device parser, but the one-entry-per-input layout is sound when the
-/// inputs do not collide).
+/// sub-group slot, so no entry is overwritten.
 #[test]
 fn several_type_2_devices_with_disjoint_inputs_build() {
     // Devices 0 and 7 are type 2; inputs (0,2) and (5,6) share nothing.
@@ -361,10 +373,10 @@ fn several_type_2_devices_with_disjoint_inputs_build() {
     // mask: type-2 at index 0 and 7 -> 0x81; top = highest input + 1 = 7.
     assert_eq!(pwr_device_status_shape(&vb), Some((0x81, 7)));
 
-    // A colliding pair now also builds (slots only, no sub-group) — the stock layout.
+    // A colliding pair without a relationship table builds slots only (sub-group count = 0).
     let rom = rom_with_pwr_devices(&[2, 0, 0, 0, 0, 0, 0, 2], &[(0, 0, 2), (7, 2, 6)]);
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
-    assert_eq!(pwr_device_status_shape(&vb), Some((0x81, 7)));
+    assert_eq!(pwr_device_status_shape(&vb), Some((0x81, 0)));
 }
 
 #[test]
@@ -421,4 +433,52 @@ fn stock_v100_power_topology_relationships_match_capture() {
     assert_eq!(u32_at(sub + 0x10 + 5 * 0x40 + 8), 0xffff_f000);
     assert_eq!(u32_at(sub + 0x10 + 6 * 0x40 + 4), 0);
     assert_eq!(u32_at(sub + 0x10 + 6 * 0x40 + 8), 0x1000);
+}
+
+#[test]
+fn pwr_chrelationship_rejects_unknown_type_and_truncated_weight() {
+    // Unknown relationship type (2 != WEIGHT) is refused by both shape and emit.
+    let mut rom = rom_with_pwr_devices(&[1, 2], &[(1, 0, 0)]);
+    rom[0x104] = 6;
+    rom[0x105] = 1;
+    let rel_base = 0x106 + 20 * 22;
+    rom[rel_base] = 2; // unsupported relationship type
+    rom[rel_base + 1] = 0;
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_device_status_shape(&vb), None);
+    assert_eq!(pwr_device_header(&rom), None);
+
+    // Valid type=1 but ROM truncated inside the 4-byte weight field: both shape and emit refuse.
+    rom[rel_base] = 1;
+    rom.truncate(rel_base + 4); // only 2 of 4 weight bytes present
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_device_status_shape(&vb), None);
+    assert_eq!(pwr_device_header(&rom), None);
+}
+
+#[test]
+fn pwr_chrelationship_deep_transitive_dep_mask_reaches_fixed_point() {
+    // 6-level summation chain: ch5 -> ch4 -> ch3 -> ch2 -> ch1 -> ch0 (depth > 4).
+    let mut rom = rom_with_pwr_devices(
+        &[1, 2, 2, 2, 2, 2],
+        &[(1, 0, 0), (2, 1, 1), (3, 2, 2), (4, 3, 3), (5, 4, 4)],
+    );
+    rom[0x104] = 6;
+    rom[0x105] = 5;
+    let rel_base = 0x106 + 20 * 22;
+    for j in 0..5usize {
+        let r = rel_base + j * 6;
+        rom[r] = 1;
+        rom[r + 1] = j as u8; // rel j points to channel j
+        rom[r + 2..r + 6].copy_from_slice(&0x1000u32.to_le_bytes());
+    }
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let index = GROUPS.iter().position(|g| g.class == 0x28).unwrap();
+    let mut buf = vec![0u8; GROUPS[index].region as usize];
+    emit(&vb, index, &mut |at, b| buf[at as usize] = b).expect("emit ok");
+    let u32_at = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    // Header +0x1c preserves low-8 mask (0x3f here, 0x83 on SXM2, 0xff on PCIe).
+    assert_eq!(u32_at(0x1c), 0x3f);
+    // ch5 depends transitively on ch0..ch4 => mask 0x1f.
+    assert_eq!(u32_at(0x30 + 5 * 0x150 + 0x20), 0x1f);
 }
