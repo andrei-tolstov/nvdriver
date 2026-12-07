@@ -693,6 +693,13 @@ static void test_fan_channels_and_ext_motherboard_feed(void)
     CHECK(ext_fan_pct_show(&mock_dev, &dev_attr_ext_fan_pct, buf) > 0 &&
           strcmp(buf, "50\n") == 0,
           "ext_fan_pct_show prints current percentage");
+    {
+        u32 rpm = 0, pwm = 0;
+        u32 fmask = nv_rs_hwmon_get_fan(30, &rpm, &pwm);
+        CHECK(fmask == (NV_RS_HWMON_VALID_FAN_RPM | NV_RS_HWMON_VALID_FAN_PWM) &&
+              rpm == 1650 && pwm == 128,
+              "nv_rs_hwmon_get_fan returns fresh external RPM and PWM");
+    }
 
     /* Out-of-range inputs are rejected without corrupting live readings. */
     CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "99999\n", 6) == -EINVAL,

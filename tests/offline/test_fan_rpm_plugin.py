@@ -59,6 +59,16 @@ class FanRpmPluginTests(unittest.TestCase):
         self.assertIsNotNone(chosen_auto)
         self.assertEqual(chosen_auto.name, "FAN1")
 
+        # 3-pin tachometer glitch (> max_valid_rpm) is skipped in favor of next valid sensor.
+        glitchy = [
+            fan_plugin.FanReading(source="ipmi", name="FAN1", rpm=19125),
+            fan_plugin.FanReading(source="ipmi", name="FAN5", rpm=1200),
+        ]
+        chosen_clean = fan_plugin.select_fan(glitchy, sensor_priority=["FAN1", "FAN5"], max_valid_rpm=10000)
+        self.assertIsNotNone(chosen_clean)
+        self.assertEqual(chosen_clean.name, "FAN5")
+        self.assertEqual(chosen_clean.rpm, 1200)
+
     def test_motherboard_hwmon_scan_and_nvdriver_publish_clear(self):
         with tempfile.TemporaryDirectory() as tmp:
             # Motherboard Super-I/O chip (nct6775)

@@ -52,6 +52,14 @@ pub const UTIL_DOMAIN_FB: u32 = 0x0000_0010;
 pub const CMD_PERF_GET_CURRENT_PSTATE: u32 = 0x2080_2068;
 pub const LEN_PERF_GET_CURRENT_PSTATE: usize = 4;
 
+/// `NV2080_CTRL_CMD_FAN_COOLER_GET_INFO` (528 B in R580).
+pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
+pub const LEN_FAN_COOLER_GET_INFO: usize = 528;
+
+/// `NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS` (776 B in R580).
+pub const CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_852f;
+pub const LEN_FAN_COOLER_GET_STATUS: usize = 776;
+
 /// `HwmonSample::valid_mask` bits.
 pub const VALID_TEMP: u32 = 1 << 0;
 pub const VALID_TEMP_MAX: u32 = 1 << 1;
@@ -429,6 +437,52 @@ pub fn decode_current_pstate(buf: &[u8]) -> Option<u32> {
     }
     let idx = mask.trailing_zeros();
     (idx <= 15).then_some(idx)
+}
+
+/// Converts a Linux `hwmon` `pwm1` value (`0..=255`) to NVIDIA UFXP16.16 fan level
+/// (`0x0000..=0x10000`, where `0x10000` == 100%).
+#[inline(always)]
+pub const fn pwm_u8_to_fxp16_16(pwm: u8) -> u32 {
+    ((pwm as u32) * 0x1_0000 + 127) / 255
+}
+
+/// Encodes `NV2080_CTRL_CMD_FAN_COOLER_GET_INFO` (`0x2080_852e`, 528 B) for NVML.
+/// Offset `+0x00` holds `coolerMask` (verified from `libnvidia-ml.so.580.178.04`).
+pub fn encode_fan_cooler_info(params: &mut [u8], cooler_mask: u32) -> bool {
+    if params.len() < LEN_FAN_COOLER_GET_INFO {
+        return false;
+    }
+    wr32(params, 0x00, cooler_mask);
+    true
+}
+
+/// Encodes `NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS` (`0x2080_852f`, 776 B) for NVML
+/// cooler index 0 (entry stride `0x30`, verified from `libnvidia-ml.so.580.178.04`):
+/// - `+0x00`: `coolerMask` (`0x1`)
+/// - `+0x04`: `super.objMask` (`0x1`)
+/// - `+0x0c`: `coolers[0].rpmCurr` (tachometer RPM)
+/// - `+0x10`: `coolers[0].levelMin` (UFXP16.16, `0`)
+/// - `+0x14`: `coolers[0].levelMax` (UFXP16.16, `0x10000` = 100%)
+/// - `+0x18`: `coolers[0].levelCurrent` (UFXP16.16, `0..=0x10000`)
+pub fn encode_fan_cooler_status(
+    params: &mut [u8],
+    rpm: Option<u32>,
+    pwm_u8: Option<u8>,
+) -> bool {
+    if params.len() < LEN_FAN_COOLER_GET_STATUS {
+        return false;
+    }
+    let level_curr = match pwm_u8 {
+        Some(p) => pwm_u8_to_fxp16_16(p),
+        None => 0,
+    };
+    wr32(params, 0x00, 0x1);
+    wr32(params, 0x04, 0x1);
+    wr32(params, 0x0c, rpm.unwrap_or(0));
+    wr32(params, 0x10, 0);
+    wr32(params, 0x14, 0x1_0000);
+    wr32(params, 0x18, level_curr);
+    true
 }
 
 /// Zero-extra-RPC reply sniffer: extracts any hwmon telemetry from a successful GSP-RM
@@ -898,5 +952,20 @@ mod tests {
         assert_eq!(oob.valid_mask, VALID_FAN_PWM);
         assert_eq!(oob.fan_rpm, 0);
         assert_eq!(oob.fan_pwm, 255);
+
+        // NVML 0x2080_852e / 0x2080_852f encoding matches libnvidia-ml.so.580.178.04.
+        let mut info = vec![0u8; LEN_FAN_COOLER_GET_INFO];
+        assert!(encode_fan_cooler_info(&mut info, 0x1));
+        assert_eq!(rd32(&info, 0x00), Some(0x1));
+
+        let mut st = vec![0u8; LEN_FAN_COOLER_GET_STATUS];
+        assert!(encode_fan_cooler_status(&mut st, Some(1650), Some(140))); // ~55%
+        assert_eq!(rd32(&st, 0x00), Some(0x1));
+        assert_eq!(rd32(&st, 0x0c), Some(1650));
+        assert_eq!(rd32(&st, 0x10), Some(0));
+        assert_eq!(rd32(&st, 0x14), Some(0x1_0000));
+        let fxp = rd32(&st, 0x18).unwrap();
+        let nvml_pct = ((fxp * 100) >> 16) + (((fxp * 100) >> 15) & 1);
+        assert_eq!(nvml_pct, 55);
     }
 }

@@ -1055,6 +1055,52 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
+u32 nv_rs_hwmon_get_fan(u32 gpu_id, u32 *out_rpm, u32 *out_pwm)
+{
+    int i;
+
+    if (out_rpm)
+        *out_rpm = 0;
+    if (out_pwm)
+        *out_pwm = 0;
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                u32 mask;
+                u32 ret = 0;
+
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                if (!READ_ONCE(slot->removing)) {
+                    mask = (u32)atomic_read(&slot->valid_mask);
+                    if ((mask & NV_RS_HWMON_VALID_FAN_RPM) &&
+                        nv_rs_hwmon_channel_fresh(
+                            slot, NV_RS_HWMON_LIVE_FAN_RPM,
+                            slot->live_stamps[NV_RS_HWMON_LIVE_FAN_RPM])) {
+                        if (out_rpm)
+                            *out_rpm = (u32)atomic_read(&slot->fan_rpm);
+                        ret |= NV_RS_HWMON_VALID_FAN_RPM;
+                    }
+                    if ((mask & NV_RS_HWMON_VALID_FAN_PWM) &&
+                        nv_rs_hwmon_channel_fresh(
+                            slot, NV_RS_HWMON_LIVE_FAN_PWM,
+                            slot->live_stamps[NV_RS_HWMON_LIVE_FAN_PWM])) {
+                        if (out_pwm)
+                            *out_pwm = (u32)atomic_read(&slot->fan_pwm);
+                        ret |= NV_RS_HWMON_VALID_FAN_PWM;
+                    }
+                }
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return ret;
+            }
+        }
+    }
+    return 0;
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 /*
@@ -1104,6 +1150,16 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
     (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+
+u32 nv_rs_hwmon_get_fan(u32 gpu_id, u32 *out_rpm, u32 *out_pwm)
+{
+    (void)gpu_id;
+    if (out_rpm)
+        *out_rpm = 0;
+    if (out_pwm)
+        *out_pwm = 0;
+    return 0;
 }
 
 #endif /* IS_ENABLED(CONFIG_HWMON) */

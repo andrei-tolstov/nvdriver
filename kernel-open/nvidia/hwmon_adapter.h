@@ -68,4 +68,9 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);
 
+/* Read fresh fan telemetry (native or externally fed via ext_fan_rpm/ext_fan_pct).
+ * Returns bitmask of valid channels (NV_RS_HWMON_VALID_FAN_RPM | NV_RS_HWMON_VALID_FAN_PWM),
+ * or 0 if no fresh fan telemetry is available. */
+u32 nv_rs_hwmon_get_fan(u32 gpu_id, u32 *out_rpm, u32 *out_pwm);
+
 #endif

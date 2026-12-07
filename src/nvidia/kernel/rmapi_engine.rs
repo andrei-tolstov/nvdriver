@@ -5368,6 +5368,55 @@ impl LiveEnginePool {
                 }
                 Some(NvStatus::OK)
             }
+            // NV2080_CTRL_CMD_FAN_COOLER_GET_INFO (`0x2080_852e`, 528 B) &
+            // NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (`0x2080_852f`, 776 B):
+            // Surface live cooling fan RPM/PWM (native or externally fed via hwmon ext_fan_*)
+            // to NVML (`nvidia-smi` / `nvtop`). Falls through when no fresh fan telemetry exists.
+            0x2080_852e if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_INFO => {
+                #[cfg(not(test))]
+                {
+                    unsafe extern "C" {
+                        fn nv_rs_hwmon_get_fan(
+                            gpu_id: u32,
+                            out_rpm: *mut u32,
+                            out_pwm: *mut u32,
+                        ) -> u32;
+                    }
+                    let mut rpm = 0u32;
+                    let mut pwm = 0u32;
+                    let mask = unsafe { nv_rs_hwmon_get_fan(eng.gpu_id, &mut rpm, &mut pwm) };
+                    if mask != 0 {
+                        let _ = nv_rs_core::gpu::hwmon_telemetry::encode_fan_cooler_info(params, 0x1);
+                        return Some(NvStatus::OK);
+                    }
+                }
+                None
+            }
+            0x2080_852f if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_STATUS => {
+                #[cfg(not(test))]
+                {
+                    use nv_rs_core::gpu::hwmon_telemetry::{
+                        VALID_FAN_PWM, VALID_FAN_RPM, encode_fan_cooler_status,
+                    };
+                    unsafe extern "C" {
+                        fn nv_rs_hwmon_get_fan(
+                            gpu_id: u32,
+                            out_rpm: *mut u32,
+                            out_pwm: *mut u32,
+                        ) -> u32;
+                    }
+                    let mut rpm = 0u32;
+                    let mut pwm = 0u32;
+                    let mask = unsafe { nv_rs_hwmon_get_fan(eng.gpu_id, &mut rpm, &mut pwm) };
+                    if mask != 0 {
+                        let rpm_opt = ((mask & VALID_FAN_RPM) != 0).then_some(rpm);
+                        let pwm_opt = ((mask & VALID_FAN_PWM) != 0).then_some(pwm.min(255) as u8);
+                        let _ = encode_fan_cooler_status(params, rpm_opt, pwm_opt);
+                        return Some(NvStatus::OK);
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
