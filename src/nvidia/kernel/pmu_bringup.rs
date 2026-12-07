@@ -4100,6 +4100,22 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     record.map(|(mw, _)| mw)
 }
 
+/// Dry-runs every VBIOS group serializer before touching BAR2 or the live PMU,
+/// returning `Err(group_index + 1)` on the first malformed table so bring-up fails
+/// cleanly before any partial SET sequence is sent.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_validate_groups(vb: &gv100_pmu_tables::Vbios<'_>) -> Result<(), u32> {
+    let mut g = 0usize;
+    while g < gv100_pmu_tables::GROUPS.len() {
+        if gv100_pmu_tables::emit(vb, g, &mut |_, _| {}).is_none() {
+            return Err((g as u32) + 1);
+        }
+        g += 1;
+    }
+    Ok(())
+}
+
 /// Stock's boot sequence, built: the nine groups, each followed by its SET request, then
 /// three PWR_DEVICE copy-outs 1 s apart (as stock). Stops at the first failed command or
 /// halted PMU. Returns the commands completed; on success the copy-out shape is stored
@@ -4118,6 +4134,10 @@ fn pmu_built_sequence(
         log(2, 0xffff, 0, 0);
         return (0, 0);
     };
+    if let Err(bad_group) = pmu_validate_groups(vb) {
+        log(3, bad_group, 4, 0);
+        return (0, 0);
+    }
     log(2, mask, u32::from(count), 0);
     let sets = gv100_pmu_tables::GROUPS.len() as u32;
     let mut k = 0u32;

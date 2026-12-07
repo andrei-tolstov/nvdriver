@@ -460,18 +460,21 @@ fn pwr_chrelationship_rejects_unknown_type_and_truncated_weight() {
 
 #[test]
 fn pwr_chrelationship_deep_transitive_dep_mask_reaches_fixed_point() {
-    // 6-level summation chain: ch5 -> ch4 -> ch3 -> ch2 -> ch1 -> ch0 (depth > 4).
+    // Descending 6-level summation chain: ch0 -> ch5 -> ch4 -> ch3 -> ch2 -> ch1 (ch1 physical).
+    // Because ch0 sits at index 0 before ch2..ch5, a single ascending pass only yields 0x30
+    // ({5, 4}) for ch0; reaching 0x3e ({5, 4, 3, 2, 1}) exercises multiple fixed-point passes.
     let mut rom = rom_with_pwr_devices(
-        &[1, 2, 2, 2, 2, 2],
-        &[(1, 0, 0), (2, 1, 1), (3, 2, 2), (4, 3, 3), (5, 4, 4)],
+        &[2, 1, 2, 2, 2, 2],
+        &[(0, 0, 0), (5, 1, 1), (4, 2, 2), (3, 3, 3), (2, 4, 4)],
     );
     rom[0x104] = 6;
     rom[0x105] = 5;
     let rel_base = 0x106 + 20 * 22;
-    for j in 0..5usize {
+    let rel_targets: [u8; 5] = [5, 4, 3, 2, 1];
+    for (j, &target_ch) in rel_targets.iter().enumerate() {
         let r = rel_base + j * 6;
         rom[r] = 1;
-        rom[r + 1] = j as u8; // rel j points to channel j
+        rom[r + 1] = target_ch;
         rom[r + 2..r + 6].copy_from_slice(&0x1000u32.to_le_bytes());
     }
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
@@ -481,6 +484,8 @@ fn pwr_chrelationship_deep_transitive_dep_mask_reaches_fixed_point() {
     let u32_at = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
     // Header +0x1c preserves low-8 mask (0x3f here, 0x83 on SXM2, 0xff on PCIe).
     assert_eq!(u32_at(0x1c), 0x3f);
-    // ch5 depends transitively on ch0..ch4 => mask 0x1f.
-    assert_eq!(u32_at(0x30 + 5 * 0x150 + 0x20), 0x1f);
+    // ch0 depends transitively on ch1..ch5 => mask 0x3e (single pass would only yield 0x30).
+    let slot_off = |i: usize| 0x30 + i * 0x150;
+    assert_eq!(u32_at(slot_off(0) + 0x20), 0x3e);
+    assert_eq!(u32_at(slot_off(5) + 0x20), 0x1e);
 }
