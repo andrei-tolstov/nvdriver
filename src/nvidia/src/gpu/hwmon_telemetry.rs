@@ -453,6 +453,9 @@ pub fn encode_fan_cooler_info(params: &mut [u8], cooler_mask: u32) -> bool {
         return false;
     }
     wr32(params, 0x00, cooler_mask);
+    wr32(params, 0x04, 0);
+    // NVML 580.178.04 reads `coolerMask` at `+0x08` (`mov -0x238(%rbp),%eax` from `-0x240(%rbp)`).
+    wr32(params, 0x08, cooler_mask);
     true
 }
 
@@ -478,6 +481,7 @@ pub fn encode_fan_cooler_status(
     };
     wr32(params, 0x00, 0x1);
     wr32(params, 0x04, 0x1);
+    wr32(params, 0x08, 0);
     wr32(params, 0x0c, rpm.unwrap_or(0));
     wr32(params, 0x10, 0);
     wr32(params, 0x14, 0x1_0000);
@@ -957,6 +961,7 @@ mod tests {
         let mut info = vec![0u8; LEN_FAN_COOLER_GET_INFO];
         assert!(encode_fan_cooler_info(&mut info, 0x1));
         assert_eq!(rd32(&info, 0x00), Some(0x1));
+        assert_eq!(rd32(&info, 0x08), Some(0x1));
 
         let mut st = vec![0u8; LEN_FAN_COOLER_GET_STATUS];
         assert!(encode_fan_cooler_status(&mut st, Some(1650), Some(140))); // ~55%
