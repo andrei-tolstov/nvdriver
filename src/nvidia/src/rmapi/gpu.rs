@@ -2726,6 +2726,10 @@ pub struct GpuFacts {
     pub live_mclk_observed: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
+    /// Board power policy envelope `(min, default, max)` parsed from VBIOS `PWR_POLICY`
+    /// (BIT `'P'` slot `0x2c`, `tgpPolicyIdx`), when available; overrides the static
+    /// PCI-ID fallback in `nvml_ctrl::pwr_limits_for_board`.
+    pub vbios_pwr_limits: Option<crate::rmapi::nvml_ctrl::PwrLimits>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
@@ -2989,6 +2993,7 @@ impl GpuFacts {
             live_mclk_observed: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
+            vbios_pwr_limits: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
@@ -3088,9 +3093,24 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
-    /// The board's power policy envelope (`nvml_ctrl::pwr_limits_for_board`).
+    /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
+    /// falling back to `nvml_ctrl::pwr_limits_for_board`.
     pub fn pwr_limits(&self) -> crate::rmapi::nvml_ctrl::PwrLimits {
-        crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
+        self.vbios_pwr_limits.unwrap_or_else(|| {
+            crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
+        })
+    }
+    /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. If `power_limit_mw`
+    /// is still at the pre-VBIOS fallback default, updates it to `limits.default_mw`;
+    /// otherwise clamps it into `[limits.min_mw, limits.max_mw]`.
+    pub fn set_vbios_pwr_limits(&mut self, limits: crate::rmapi::nvml_ctrl::PwrLimits) {
+        let prev_default = self.pwr_limits().default_mw;
+        self.vbios_pwr_limits = Some(limits);
+        if self.power_limit_mw == prev_default {
+            self.power_limit_mw = limits.default_mw;
+        } else {
+            self.power_limit_mw = self.power_limit_mw.clamp(limits.min_mw, limits.max_mw);
+        }
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {

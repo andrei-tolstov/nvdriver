@@ -2047,6 +2047,26 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
                     unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
                 }
             }
+            if let Ok(ref cap) = captured {
+                if let Some(vb) = gv100_pmu_tables::Vbios::new(
+                    cap.bytes(),
+                    cap.bit,
+                    cap.base,
+                    cap.expansion,
+                ) {
+                    if let Some((min_mw, default_mw, max_mw)) =
+                        gv100_pmu_tables::pwr_policy_tgp_limits(&vb)
+                    {
+                        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                        crate::rmapi_node::set_gpu_vbios_power_limits(
+                            gpu_id,
+                            min_mw,
+                            default_mw,
+                            max_mw,
+                        );
+                    }
+                }
+            }
             *field!(io, pmu_vbios) = captured.ok();
         }
     }
@@ -2790,9 +2810,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
                                 let mut last_activity_epoch =
                                     crate::rmapi_node::gpu_activity_epoch(init_gpu_id);
+                                let default_pl_mw =
+                                    crate::rmapi_node::gpu_default_power_limit_mw(init_gpu_id);
                                 let mut power_cap_gov =
                                     nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(
-                                        300_000,
+                                        default_pl_mw,
                                         74,
                                         applied_gpc_ndiv,
                                     );
