@@ -2825,6 +2825,9 @@ struct PowerLimitSlot {
     gpu_id: AtomicU32,
     limit_mw: AtomicU32,
     activity_epoch: AtomicU32,
+    vbios_min_mw: AtomicU32,
+    vbios_default_mw: AtomicU32,
+    vbios_max_mw: AtomicU32,
 }
 
 impl PowerLimitSlot {
@@ -2833,6 +2836,9 @@ impl PowerLimitSlot {
             gpu_id: AtomicU32::new(0),
             limit_mw: AtomicU32::new(0),
             activity_epoch: AtomicU32::new(0),
+            vbios_min_mw: AtomicU32::new(0),
+            vbios_default_mw: AtomicU32::new(0),
+            vbios_max_mw: AtomicU32::new(0),
         }
     }
 }
@@ -2875,6 +2881,69 @@ pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.limit_mw.load(Ordering::Acquire))
         .unwrap_or(0)
+}
+
+/// Records VBIOS `PWR_POLICY` TGP limits `(min_mw, default_mw, max_mw)` for `gpu_id`
+/// and publishes `default_mw` to hwmon/rmapi when no user power limit has been set yet.
+#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+#[inline]
+pub(crate) fn set_gpu_vbios_power_limits(
+    gpu_id: u32,
+    min_mw: u32,
+    default_mw: u32,
+    max_mw: u32,
+) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        // Publish `min`/`default` before `max` (Release) so readers loading `max` first
+        // with Acquire observe a consistent triplet.
+        slot.vbios_min_mw.store(min_mw, Ordering::Relaxed);
+        slot.vbios_default_mw.store(default_mw, Ordering::Relaxed);
+        slot.vbios_max_mw.store(max_mw, Ordering::Release);
+        if slot.limit_mw.load(Ordering::Acquire) == 0 {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+                fn nv_rs_hwmon_set_limits(
+                    gpu_id: u32,
+                    power_cap_mw: u32,
+                    temp_max_c: u32,
+                    temp_crit_c: u32,
+                );
+            }
+            unsafe {
+                nv_rs_rmapi_set_power_cap_mw(gpu_id, default_mw);
+                nv_rs_hwmon_set_limits(gpu_id, default_mw, 0, 0);
+            }
+        }
+    }
+}
+
+#[inline]
+fn gpu_vbios_power_limits(gpu_id: u32) -> Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> {
+    let slot = power_limit_slot(gpu_id, false)?;
+    let max_mw = slot.vbios_max_mw.load(Ordering::Acquire);
+    if max_mw == 0 {
+        return None;
+    }
+    let min_mw = slot.vbios_min_mw.load(Ordering::Relaxed);
+    let default_mw = slot.vbios_default_mw.load(Ordering::Relaxed);
+    if min_mw > 0 && min_mw <= default_mw && default_mw <= max_mw {
+        Some(nv_rs_core::rmapi::nvml_ctrl::PwrLimits {
+            min_mw,
+            default_mw,
+            max_mw,
+        })
+    } else {
+        None
+    }
+}
+
+/// Effective default power cap in mW for `PowerCapGovernor`: VBIOS `PWR_POLICY` rated
+/// limit when available, otherwise the legacy 300 W GV100 SXM2 default.
+#[inline]
+pub(crate) fn gpu_default_power_limit_mw(gpu_id: u32) -> u32 {
+    gpu_vbios_power_limits(gpu_id)
+        .map(|l| l.default_mw)
+        .unwrap_or(nv_rs_core::rmapi::nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW)
 }
 
 #[inline]
@@ -4182,6 +4251,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 } else if let Some(target_gpu) =
                     (&*node).escape_target_gpu_id(escape, top, params_slice)
                 {
+                    if matches!(
+                        cmd,
+                        0x2080_a618 | 0x2080_a619 | 0x2080_a61a | 0x2080_e61d | 0x2080_e61e
+                    ) {
+                        if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
+                            if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
+                                f.set_vbios_pwr_limits(limits);
+                            }
+                        }
+                    }
                     if !crate::ga10x::is_ga10x(target_gpu)
                         && !crate::gsp_bringup::has_session_for(target_gpu)
                     {
