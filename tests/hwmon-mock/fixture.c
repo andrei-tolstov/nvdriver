@@ -644,6 +644,89 @@ static void test_removal_during_failing_poll_returns_enodata(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static long read_fan_rpm(void)
+{
+    long val = 0;
+    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val);
+    return rc ? rc : val;
+}
+
+static long read_fan_pwm(void)
+{
+    long val = 0;
+    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val);
+    return rc ? rc : val;
+}
+
+static void test_fan_channels_and_ext_motherboard_feed(void)
+{
+    const char *label = NULL;
+    char buf[64];
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 30) == 0, "register fan test slot");
+    mock_set_hwmon_ext_fan_ttl_ms(10000);
+    mock_poll_rc = -ENODEV;
+
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_fan, hwmon_fan_input, 0) == 0444,
+          "fan1_input is visible");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_fan, hwmon_fan_label, 0) == 0444,
+          "fan1_label is visible");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_pwm, hwmon_pwm_input, 0) == 0444,
+          "pwm1 is visible");
+    CHECK(nv_rs_hwmon_read_string(&mock_dev, hwmon_fan, hwmon_fan_label, 0, &label) == 0 &&
+          label && strcmp(label, "GPU Fan") == 0,
+          "fan1_label reads 'GPU Fan'");
+    CHECK(read_fan_rpm() == -ENODATA, "unset fan1_input returns -ENODATA");
+    CHECK(read_fan_pwm() == -ENODATA, "unset pwm1 returns -ENODATA");
+
+    /* Push external motherboard fan RPM & duty % via sysfs attributes. */
+    CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "1650\n", 5) == 5,
+          "ext_fan_rpm accepts valid RPM");
+    CHECK(ext_fan_pct_store(&mock_dev, &dev_attr_ext_fan_pct, "50\n", 3) == 3,
+          "ext_fan_pct accepts valid percentage");
+    CHECK(read_fan_rpm() == 1650, "fan1_input reflects ext_fan_rpm");
+    CHECK(read_fan_pwm() == 128, "pwm1 reflects ext_fan_pct (50% -> 128)");
+    CHECK(ext_fan_rpm_show(&mock_dev, &dev_attr_ext_fan_rpm, buf) > 0 &&
+          strcmp(buf, "1650\n") == 0,
+          "ext_fan_rpm_show prints current RPM");
+    CHECK(ext_fan_pct_show(&mock_dev, &dev_attr_ext_fan_pct, buf) > 0 &&
+          strcmp(buf, "50\n") == 0,
+          "ext_fan_pct_show prints current percentage");
+
+    /* Out-of-range inputs are rejected without corrupting live readings. */
+    CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "99999\n", 6) == -EINVAL,
+          "ext_fan_rpm rejects out-of-range RPM");
+    CHECK(ext_fan_pct_store(&mock_dev, &dev_attr_ext_fan_pct, "101\n", 4) == -EINVAL,
+          "ext_fan_pct rejects >100%");
+    CHECK(read_fan_rpm() == 1650, "rejected write leaves ext_fan_rpm intact");
+
+    /* A GPU poll that only returns temperature must NOT clobber external fan readings. */
+    mock_poll_rc = 0;
+    memset(&mock_sample, 0, sizeof(mock_sample));
+    mock_sample.temp_mc = 44000;
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_jiffies += msecs_to_jiffies(3000);
+    CHECK(read_temp() == 44000, "GPU poll refreshes temperature");
+    CHECK(read_fan_rpm() == 1650, "GPU poll without fan preserves external RPM within TTL");
+    CHECK(read_fan_pwm() == 128, "GPU poll without fan preserves external PWM within TTL");
+
+    /* Advancing past hwmon_ext_fan_ttl_ms expires external fan readings cleanly. */
+    mock_jiffies += msecs_to_jiffies(8000);
+    CHECK(read_fan_rpm() == -ENODATA, "expired ext_fan_rpm returns -ENODATA");
+    CHECK(read_fan_pwm() == -ENODATA, "expired ext_fan_pct returns -ENODATA");
+
+    /* Explicit -1 clears active external fan reading immediately. */
+    CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "1200\n", 5) == 5,
+          "re-arm ext_fan_rpm");
+    CHECK(read_fan_rpm() == 1200, "re-armed fan1_input reads 1200");
+    CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "-1\n", 3) == 3,
+          "ext_fan_rpm -1 clears reading");
+    CHECK(read_fan_rpm() == -ENODATA, "cleared ext_fan_rpm returns -ENODATA");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -705,6 +788,7 @@ int main(void)
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
     test_removal_during_failing_poll_returns_enodata();
     test_temp1_label_selection();
+    test_fan_channels_and_ext_motherboard_feed();
 #else
     test_disabled_hwmon_stubs();
 #endif

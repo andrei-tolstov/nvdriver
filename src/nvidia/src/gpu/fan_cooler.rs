@@ -112,18 +112,28 @@ impl FanCoolerState {
         Ok(())
     }
 
+    /// Decodes a raw `NV_PMGR_TACH0` register value into fan speed in RPM.
+    /// Returns `None` if the register indicates a lost/unpopulated GPU (`0xffff_ffff` / `0xbad...`)
+    /// or zero tachometer period (no onboard fan or stopped tachometer).
+    pub const fn decode_tach_rpm(raw: u32) -> Option<u32> {
+        if raw == u32::MAX || (raw >> 20) == 0xbad {
+            return None;
+        }
+        let period = raw & 0x00ff_ffff;
+        if period == 0 {
+            return None;
+        }
+        // Standard 2-pulses-per-rev tachometer @ 108 MHz reference: RPM = (60 * 108_000_000) / (2 * period).
+        Some((3_240_000_000u64 / period as u64) as u32)
+    }
+
     /// Reads current fan tachometer RPM from `NV_PMGR_TACH0`.
     pub fn read_tach_rpm(&self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
         let raw = io.read32(NV_PMGR_TACH0)?;
         if raw == u32::MAX {
             return Err(NvStatus(0x0f)); // NV_ERR_GPU_IS_LOST
         }
-        let period = raw & 0x00ff_ffff;
-        if period == 0 {
-            return Ok(0);
-        }
-        // Standard 2-pulses-per-rev tachometer @ 108 MHz reference: RPM = (60 * 108_000_000) / (2 * period).
-        Ok((3_240_000_000u64 / u64::from(period)) as u32)
+        Ok(Self::decode_tach_rpm(raw).unwrap_or(0))
     }
 }
 

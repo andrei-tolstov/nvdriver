@@ -2063,6 +2063,10 @@ pub(crate) unsafe fn update_live_telemetry(
                     gpu_util_pct: u32,
                     mem_util_pct: u32,
                 );
+                fn nv_rs_hwmon_update_sample(
+                    gpu_id: u32,
+                    sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+                );
             }
             nv_rs_hwmon_update(
                 gpu_id,
@@ -2074,6 +2078,18 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_gpu_util_pct,
                 f.live_mem_util_pct,
             );
+            // Publish native onboard fan RPM only when NV_PMGR_TACH0 reports a real spinning
+            // tachometer; passive datacenter boards (e.g. Tesla V100/P100) read 0/invalid and
+            // leave fan1_input free for external motherboard fan telemetry via ext_fan_rpm.
+            let tach_raw = rd(nv_rs_core::gpu::fan_cooler::NV_PMGR_TACH0 as u64);
+            if let Some(rpm) = nv_rs_core::gpu::fan_cooler::FanCoolerState::decode_tach_rpm(tach_raw)
+            {
+                if (100..=nv_rs_core::gpu::hwmon_telemetry::FAN_RPM_MAX).contains(&rpm) {
+                    let fan_sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default()
+                        .with_fan(Some(rpm), None);
+                    nv_rs_hwmon_update_sample(gpu_id, &fan_sample);
+                }
+            }
         }
     }
 }

@@ -1,0 +1,17 @@
+[Unit]
+Description=nvdriver Motherboard Cooling Fan RPM Telemetry Bridge
+After=multi-user.target nvdriver-nodes.service
+Wants=nvdriver-nodes.service
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+# Customize --source (auto|ipmi|hwmon), --sensor (e.g. FAN3,FAN1), and --max-rpm as needed.
+ExecStart=/usr/bin/python3 /usr/local/bin/nvdriver_fan_rpm.py --daemon --source ipmi --sensor FAN3,FAN1 --interval 3
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t u8;
@@ -72,15 +73,36 @@ struct attribute_group { const char *name; struct attribute **attrs; };
 struct device_attribute {
     struct attribute attr;
     ssize_t (*show)(struct device *dev, struct device_attribute *attr, char *buf);
+    ssize_t (*store)(struct device *dev, struct device_attribute *attr, const char *buf, size_t count);
 };
 #define __stringify(x) #x
 #define __ATTR_RO(_name) { .attr = { .name = __stringify(_name), .mode = 0444 }, .show = _name##_show }
+#define __ATTR_RW(_name) { .attr = { .name = __stringify(_name), .mode = 0644 }, .show = _name##_show, .store = _name##_store }
 #define DEVICE_ATTR_RO(_name) struct device_attribute dev_attr_##_name = __ATTR_RO(_name)
+#define DEVICE_ATTR_RW(_name) struct device_attribute dev_attr_##_name = __ATTR_RW(_name)
 #define ATTRIBUTE_GROUPS(_name) \
     static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; \
     static const struct attribute_group *const _name##_groups[] = { &_name##_group, NULL }
 
 #define sysfs_emit(buf, fmt, ...) snprintf(buf, 4096, fmt, __VA_ARGS__)
+
+static inline int kstrtoint(const char *s, unsigned int base, int *res)
+{
+    char *end = NULL;
+    long v;
+
+    if (!s || !res)
+        return -22;
+    v = strtol(s, &end, (int)base);
+    if (end == s)
+        return -22;
+    while (*end == ' ' || *end == '\n' || *end == '\r' || *end == '\t')
+        end++;
+    if (*end != '\0' || v < INT_MIN || v > INT_MAX)
+        return -22;
+    *res = (int)v;
+    return 0;
+}
 
 enum hwmon_sensor_types {
     hwmon_temp, hwmon_in, hwmon_curr, hwmon_power, hwmon_energy,
@@ -93,6 +115,9 @@ enum hwmon_sensor_types {
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
 #define hwmon_in_input 1
+#define hwmon_fan_input 1
+#define hwmon_fan_label 2
+#define hwmon_pwm_input 1
 #define BIT(x) (1UL << (x))
 #define HWMON_T_INPUT BIT(0)
 #define HWMON_T_MAX BIT(1)
@@ -103,6 +128,9 @@ enum hwmon_sensor_types {
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
+#define HWMON_F_INPUT BIT(0)
+#define HWMON_F_LABEL BIT(hwmon_fan_label)
+#define HWMON_PWM_INPUT BIT(0)
 struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 #define HWMON_CHANNEL_INFO(stype, ...) \
     &(struct hwmon_channel_info){ .type = hwmon_##stype, .config = (u32[]){ __VA_ARGS__ } }

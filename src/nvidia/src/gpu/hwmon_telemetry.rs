@@ -64,9 +64,14 @@ pub const VALID_MEM_CLK: u32 = 1 << 7;
 pub const VALID_GPU_UTIL: u32 = 1 << 8;
 pub const VALID_MEM_UTIL: u32 = 1 << 9;
 pub const VALID_PSTATE: u32 = 1 << 10;
+pub const VALID_FAN_RPM: u32 = 1 << 11;
+pub const VALID_FAN_PWM: u32 = 1 << 12;
+
+/// Maximum accepted fan tachometer reading in RPM (must match `NV_RS_HWMON_FAN_RPM_MAX`).
+pub const FAN_RPM_MAX: u32 = 30_000;
 
 /// C-ABI telemetry snapshot shared between Rust GSP-RM polling and `hwmon_adapter.c`.
-/// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h`.
+/// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h` (64 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HwmonSample {
@@ -82,7 +87,11 @@ pub struct HwmonSample {
     pub gpu_util_pct: u32,
     pub mem_util_pct: u32,
     pub pstate: u32,
+    pub fan_rpm: u32,
+    pub fan_pwm: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<HwmonSample>() == 64);
 
 impl HwmonSample {
     /// Builds a field-masked snapshot containing ONLY measurements that actually
@@ -133,6 +142,23 @@ impl HwmonSample {
             s.valid_mask |= VALID_MEM_UTIL;
         }
         s
+    }
+
+    /// Attaches optional fan tachometer RPM and/or PWM duty percentage (`0..=100`, mapped to
+    /// Linux `hwmon` `pwm1` `0..=255` scale) to this snapshot.
+    pub fn with_fan(mut self, rpm: Option<u32>, pwm_pct: Option<u8>) -> Self {
+        if let Some(r) = rpm {
+            if r <= FAN_RPM_MAX {
+                self.fan_rpm = r;
+                self.valid_mask |= VALID_FAN_RPM;
+            }
+        }
+        if let Some(pct) = pwm_pct {
+            let clamped = u32::from(pct.min(100));
+            self.fan_pwm = (clamped * 255 + 50) / 100;
+            self.valid_mask |= VALID_FAN_PWM;
+        }
+        self
     }
 }
 
@@ -852,5 +878,25 @@ mod tests {
         assert_eq!(full.gpu_util_pct, 0);
         assert_eq!(full.mem_util_pct, 100);
         assert_eq!(full.valid_mask & VALID_VOLT, 0);
+    }
+
+    #[test]
+    fn fan_sample_layout_and_conversion() {
+        assert_eq!(core::mem::size_of::<HwmonSample>(), 64);
+
+        let s = HwmonSample::default().with_fan(Some(1650), Some(50));
+        assert_eq!(s.valid_mask, VALID_FAN_RPM | VALID_FAN_PWM);
+        assert_eq!(s.fan_rpm, 1650);
+        assert_eq!(s.fan_pwm, 128);
+
+        let zero = HwmonSample::default().with_fan(Some(0), Some(0));
+        assert_eq!(zero.valid_mask, VALID_FAN_RPM | VALID_FAN_PWM);
+        assert_eq!((zero.fan_rpm, zero.fan_pwm), (0, 0));
+
+        // Out-of-range RPM is rejected; PWM > 100% clamps to 255.
+        let oob = HwmonSample::default().with_fan(Some(FAN_RPM_MAX + 1), Some(150));
+        assert_eq!(oob.valid_mask, VALID_FAN_PWM);
+        assert_eq!(oob.fan_rpm, 0);
+        assert_eq!(oob.fan_pwm, 255);
     }
 }
