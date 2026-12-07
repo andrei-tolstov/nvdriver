@@ -331,17 +331,22 @@ fn pwr_device_header_count_is_derived_from_the_table() {
 }
 
 /// The #136 PCIe board: four type-2 devices sharing inputs 1 and 2. Two of them collide
-/// (device 6 re-uses input 1, already claimed by device 1), so both the SET group and the
-/// copy-out shape refuse it: a shared sub-group slot would overwrite another device's entry.
+/// (device 6 re-uses input 1, already claimed by device 1). The stock 580.178.04 capture
+/// of this board shows the device-keyed slots WITHOUT the input-keyed sub-group, so we
+/// build the slots (each device owns its own slot; the input pair lives at +0x30/+0x31)
+/// and skip the sub-group entirely. The SET group and copy-out shape therefore build.
 #[test]
-fn several_type_2_devices_are_refused() {
+fn several_type_2_devices_with_colliding_inputs_build_slots_only() {
     let rom = rom_with_pwr_devices(
         &[2, 2, 1, 1, 1, 1, 2, 2, 1, 1, 0, 0, 0, 0, 0, 1],
         &[(0, 0, 2), (1, 1, 3), (6, 1, 2), (7, 5, 6)],
     );
-    assert_eq!(pwr_device_header(&rom), None);
+    // The SET group builds (header is present), even though inputs 1 and 2 collide.
+    assert!(pwr_device_header(&rom).is_some());
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
-    assert_eq!(pwr_device_status_shape(&vb), None);
+    // mask covers all four type-2 devices (0,1,6,7) plus the type-1 devices (2,3,4,5,8,9,15).
+    // types: 2,2,1,1,1,1,2,2,1,1,0,0,0,0,0,1 -> mask bits 0-9 and 15 = 0x83FF.
+    assert_eq!(pwr_device_status_shape(&vb), Some((0x83FF, 7)));
 }
 
 /// Several type-2 devices whose inputs are disjoint build fine: each input maps to its own
@@ -356,8 +361,8 @@ fn several_type_2_devices_with_disjoint_inputs_build() {
     // mask: type-2 at index 0 and 7 -> 0x81; top = highest input + 1 = 7.
     assert_eq!(pwr_device_status_shape(&vb), Some((0x81, 7)));
 
-    // A colliding pair is still refused even when the rest is disjoint.
+    // A colliding pair now also builds (slots only, no sub-group) — the stock layout.
     let rom = rom_with_pwr_devices(&[2, 0, 0, 0, 0, 0, 0, 2], &[(0, 0, 2), (7, 2, 6)]);
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
-    assert_eq!(pwr_device_status_shape(&vb), None);
+    assert_eq!(pwr_device_status_shape(&vb), Some((0x81, 7)));
 }

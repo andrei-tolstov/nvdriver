@@ -814,6 +814,13 @@ struct PwrDevices {
     mask: u32,
     smask: u32,
     top: u16,
+    /// False when two type-2 devices claim the same input index. The device-keyed
+    /// slots are still safe (each device owns its own slot; the input pair lives in
+    /// the slot at +0x30/+0x31), but the input-keyed sub-group would overwrite one
+    /// 0x40-byte entry per shared input, so it must be skipped. The stock 580.178.04
+    /// super-surface capture of exactly this board (mask 0x83ff) contains the slots
+    /// and NO sub-group, which is the layout we then emit.
+    subgroup_safe: bool,
 }
 
 fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
@@ -827,10 +834,16 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         return None;
     }
     let (mut mask, mut smask, mut top) = (0u32, 0u32, 0u16);
-    // Input indices already claimed by a type-2 device. The sub-group layout writes one
-    // 0x40-byte entry per input index, so two type-2 devices sharing an input would
-    // overwrite each other's entry — the case that halted the PMU on the #136 board.
+    // Input indices already claimed by a type-2 device. The input-keyed sub-group writes
+    // one 0x40-byte entry per input index, so two type-2 devices sharing an input would
+    // overwrite each other's entry — the case that halted the PMU on the #136 board. The
+    // device-keyed slots are unaffected (each device owns its slot, input pair at
+    // +0x30/+0x31), so on a collision we still build the slots but skip the sub-group.
+    // The stock 580.178.04 super-surface capture of the #136/#526 board (mask 0x83ff,
+    // four type-2 devices with overlapping inputs) contains exactly the slots and no
+    // sub-group, which is the layout emitted here when subgroup_safe is false.
     let mut claimed = [false; 32];
+    let mut subgroup_safe = true;
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
@@ -842,11 +855,8 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
                 if a >= 32 || b >= 32 {
                     return None;
                 }
-                // Refuse only on an input collision between type-2 devices: that is the
-                // proven-hazardous layout. Disjoint inputs map to disjoint sub-group slots
-                // and are safe to build.
                 if claimed[a as usize] || claimed[b as usize] {
-                    return None;
+                    subgroup_safe = false;
                 }
                 claimed[a as usize] = true;
                 claimed[b as usize] = true;
@@ -865,6 +875,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         mask,
         smask,
         top,
+        subgroup_safe,
     })
 }
 
@@ -905,21 +916,33 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // Sub-group after the 32 device slots: the inputs of each type-2 (derived) device,
     // bytes 14 / 15 weighted -1.0 / +1.0 (FXP4.12). [O] one card; [D] PMU firmware
     // 0x17a0f halts when this header's type byte does not match.
-    let sub = 0x30 + 32 * 0x150;
-    let mut i = 0;
-    while i < d.n {
-        let v = d.t + d.hs + i * d.es;
-        if vb.b(v)? == 0x02 {
-            let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
-            o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
-            o.u32(sub + 0x10 + a * 0x40 + 8, 0xffff_f000)?;
-            o.u32(sub + 0x10 + b * 0x40 + 8, 0x1000)?;
+    //
+    // The sub-group is input-keyed: one 0x40-byte entry per input index. When two
+    // type-2 devices share an input the entries collide and the PMU halts (the #136
+    // board). The stock 580.178.04 capture of that board shows the slots WITHOUT a
+    // sub-group, so on a collision we emit only the device-keyed slots and skip the
+    // sub-group entirely — matching the stock layout byte for byte.
+    if d.subgroup_safe {
+        let sub = 0x30 + 32 * 0x150;
+        let mut i = 0;
+        while i < d.n {
+            let v = d.t + d.hs + i * d.es;
+            if vb.b(v)? == 0x02 {
+                let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
+                o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
+                o.u32(sub + 0x10 + a * 0x40 + 8, 0xffff_f000)?;
+                o.u32(sub + 0x10 + b * 0x40 + 8, 0x1000)?;
+            }
+            i += 1;
         }
-        i += 1;
+        o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
+        o.u16(sub + 4, d.top)?; // [O] count = highest index + 1
+        o.u32(sub + 8, d.smask)
+    } else {
+        // No sub-group: the device-keyed slots above carry the input pairs at
+        // +0x30/+0x31, which is exactly what the stock capture shows for this board.
+        Some(())
     }
-    o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub + 4, d.top)?; // [O] count = highest index + 1
-    o.u32(sub + 8, d.smask)
 }
 
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
