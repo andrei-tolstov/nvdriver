@@ -270,17 +270,18 @@ def read_nvdriver_gpus(
 def select_fan(
     readings: Sequence[FanReading],
     sensor_priority: Sequence[str] = (),
+    max_valid_rpm: int = 10000,
 ) -> Optional[FanReading]:
     """Select the primary cooling fan reading using an optional priority list.
 
-    If `sensor_priority` is given (e.g. `["FAN3", "FAN1"]`), returns the first
-    matching sensor that has a live numeric RPM (falling back to the first
-    matching entry even without RPM if none have readings).
-    Otherwise returns the first sensor with a positive RPM, or the first sensor
-    with any numeric RPM.
+    Readings above `max_valid_rpm` (e.g. 3-pin tachometer glitches like 19125 RPM
+    on Supermicro BMC) are ignored when selecting a live reading.
     """
     if not readings:
         return None
+
+    def _is_valid(r: FanReading) -> bool:
+        return r.rpm is not None and 0 <= r.rpm <= max_valid_rpm
 
     if sensor_priority:
         fallback_match: Optional[FanReading] = None
@@ -295,7 +296,7 @@ def select_fan(
                 if r.chip:
                     candidates.add(f"{r.chip.lower()}:{r.name.lower()}")
                 if w in candidates:
-                    if r.rpm is not None:
+                    if _is_valid(r):
                         return r
                     if fallback_match is None:
                         fallback_match = r
@@ -303,10 +304,10 @@ def select_fan(
             return fallback_match
 
     for r in readings:
-        if r.rpm is not None and r.rpm > 0:
+        if _is_valid(r) and r.rpm and r.rpm > 0:
             return r
     for r in readings:
-        if r.rpm is not None:
+        if _is_valid(r):
             return r
     return readings[0]
 
@@ -470,6 +471,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="optional fan max RPM to estimate duty %% when source provides RPM only",
     )
     ap.add_argument(
+        "--max-valid-rpm",
+        type=int,
+        default=10000,
+        help="discard tachometer glitch spikes above this RPM (default: 10000)",
+    )
+    ap.add_argument(
         "--hwmon-root",
         default=HWMON_ROOT_DEFAULT,
         help=f"sysfs hwmon root directory (default: {HWMON_ROOT_DEFAULT})",
@@ -520,7 +527,9 @@ def run_once(args: argparse.Namespace) -> int:
         chip_filter=args.chip,
         gpus=gpus,
     )
-    selected = select_fan(fans, sensor_priority=sensor_priority)
+    selected = select_fan(
+        fans, sensor_priority=sensor_priority, max_valid_rpm=args.max_valid_rpm
+    )
     bmc_mode = read_ipmi_bmc_fan_mode() if (selected and selected.source == "ipmi") else None
 
     if args.json:
@@ -577,9 +586,15 @@ def run_daemon(args: argparse.Namespace) -> int:
                 chip_filter=args.chip,
                 gpus=gpus,
             )
-            selected = select_fan(fans, sensor_priority=sensor_priority)
-            rpm = selected.rpm if selected else None
-            duty = compute_duty_pct(selected, max_rpm=args.max_rpm) if selected else None
+            selected = select_fan(
+                fans, sensor_priority=sensor_priority, max_valid_rpm=args.max_valid_rpm
+            )
+            rpm = (
+                selected.rpm
+                if (selected and selected.rpm is not None and 0 <= selected.rpm <= args.max_valid_rpm)
+                else None
+            )
+            duty = compute_duty_pct(selected, max_rpm=args.max_rpm) if (selected and rpm is not None) else None
             updated = publish_to_nvdriver(gpus, rpm=rpm, duty_pct=duty)
 
             now = time.monotonic()
