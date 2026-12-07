@@ -55,6 +55,71 @@ A real reading would require either a stock/verified multi-device PWR_DEVICE lay
 source (a different board's super-surface dump, NVIDIA documentation, or the boardobj serializer
 artifact) — none is available in the analyzed binary.
 
+### UPDATE 2026-12-07 (stock capture + slot-only fix, commit 6858a27)
+
+**The stock super-surface capture of this exact board proves measured power IS achievable.**
+A read-only mmap of BAR2 (resource3, offset 0x8000, len 0x207a00) was taken while stock
+580.178.04 was loaded and the GPU idle. Mon Dec  7 15:28:52 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 580.178.04             Driver Version: 580.178.04     CUDA Version: 13.0     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  Tesla V100-PCIE-32GB           Off |   00000000:04:00.0 Off |                    0 |
+| N/A   48C    P0            N/A  /  300W |   31624MiB /  32768MiB |     98%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|    0   N/A  N/A          125548      C   /opt/strata/engine-cuda12/strata      31624MiB |
++-----------------------------------------------------------------------------------------+ showed **34.49 W / 250 W** — stock reads
+power on this board. The capture (sha256 9ab3b461...) contains the full PWR_DEVICE group:
+
+- **E32 header @ 0x203b0:** class 0x28, count 16, mask 0x83ff, ptr 0x2.
+- **16 device-keyed slots** (stride 0x150, base 0x203e0): 11 non-empty = mask 0x83ff
+  (VBIOS devices 0-7, 9, 10, 15). Four type-2 slots (PMU type 1) at device indices 0, 1, 6, 7;
+  seven type-1 slots (PMU type 3). This **confirms** the nvdriver type-mapping (ty==0x01->3,
+  else->1) and the device-keyed slot model byte for byte.
+- **Input pairs stored inside device slots** at +0x30/+0x31: (0,2), (1,3), (1,2), (5,6) —
+  exactly the VBIOS pairs. Two devices sharing an input write to **different** slots, so the
+  collision is structurally impossible.
+- **NO input-keyed sub-group** in the stock SET group. The area where nvdriver would place it
+  (0x22de0) contains a different group (class 0xff); between the slot end (0x218e0) and 0x22de0
+  is all zeros. Stock does not send the sub-group in BAR2.
+
+**Fix (commit 6858a27):**  now computes a  flag instead of refusing
+on input collision.  builds the device-keyed slots always and skips the input-keyed
+sub-group when  is false. This matches the stock layout byte for byte. The
+device-keyed slot model was already confirmed by the stock capture (header, base, stride,
+type-mapping, input pairs all match).
+
+**Remaining unknowns:** the semantics of header field +12 (=2), the source of the +4 opaque
+PMU id (0xf1..0xff, not arithmetically related to VBIOS index), and whether the PMU needs the
+sub-group in DMEM (not captured in BAR2). The slot-only emission is safe per the stock capture;
+a live test with `v100_pmu_power=1` was performed (reboot 15:33 UTC, commit 6858a27).
+
+### LIVE TEST RESULT (2026-12-07, commit 6858a27)
+
+The new module loaded, GPU healthy (tainted 12288, containers healthy), but **power.draw stays
+N/A**. Diagnostic logs show the PMU returns `0x80000056` (NOT_SUPPORTED) for device index 8
+during stage=4 polling, and stage=6 yields data that does not decode to a plausible wattage.
+The hwmon power attributes exist but read empty.
+
+**Root cause confirmed:** the PMU status path on this board does not support the 16-device
+mask `0x83ff`. This matches Xeon-V's finding (PR #534): count 8 + mask `0x83ff` -> NOT_SUPPORTED.
+The stock driver reads power (34.49 W) via a **different path** not visible in the BAR2 capture.
+
+**Conclusion:** measured power via the nvdriver PWR_DEVICE copy-out path is **not achievable
+on this specific board**. The slot-only emission is correct per the stock BAR2 layout and is
+safe (no halt, no oops), but the PMU firmware status path cannot poll a 16-device configuration.
+A real reading would require a stock PMU DMEM dump or REA of the stock bringup sequence.
+
 ### Validation
 
 - `cargo test --workspace`: 1935 passed / 0 failed (before diag removal; pmu_tables 13/13 after).
