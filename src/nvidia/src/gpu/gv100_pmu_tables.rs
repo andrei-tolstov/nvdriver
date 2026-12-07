@@ -818,6 +818,10 @@ struct PwrDevices {
     smask: u32,
     top: u16,
     has_rel_table: bool,
+    /// True when the sub-group entries are safe to emit (always true when backed by a
+    /// VBIOS `PWR_CHRELATIONSHIP` table; for synthetic tables without one, true only
+    /// when type-2 `(a, b)` input pairs do not collide).
+    subgroup_safe: bool,
 }
 
 fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
@@ -865,33 +869,53 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     // directly from the VBIOS PWR_CHRELATIONSHIP entries (`type`, `chIdx`, `weight`).
     let (mut smask, mut top) = (0u32, 0u16);
     let has_rel_table = rel_es >= 6 && rel_n > 0;
+    let mut subgroup_safe = true;
     if has_rel_table {
         let rel_base = t + hs + n * es;
         let mut j = 0;
         while j < rel_n {
             let r = rel_base + j * rel_es;
-            if vb.b(r)? != 0 {
-                let ch = vb.b(r + 1)?;
-                if ch >= 32 {
-                    return None;
+            let ty = vb.b(r)?;
+            // Bounds-check the full 6-byte `2b1d` entry here so `pwr_device_status_shape`
+            // and `pwr_device` agree on truncated ROMs.
+            let ch = vb.b(r + 1)?;
+            let _weight = vb.u32(r + 2)?;
+            match ty {
+                0 => {}
+                1 => {
+                    if ch >= 32 {
+                        return None;
+                    }
+                    smask |= 1 << j;
+                    top = (j as u16) + 1;
                 }
-                smask |= 1 << j;
-                top = (j as u16) + 1;
+                _ => return None,
             }
             j += 1;
         }
     } else {
         // Fallback for synthetic VBIOS tables without a trailing relationship section:
-        // derive sub-group indices from type-2 `(first, last)` pairs when disjoint.
+        // derive sub-group indices from type-2 `(first, last)` pairs only when disjoint.
+        // If two type-2 devices share an input, skip emitting colliding sub-group entries.
+        let mut claimed = [false; 32];
         let mut i = 0;
         while i < n {
             let v = t + hs + i * es;
             if vb.b(v)? == 0x02 {
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
+                if claimed[a as usize] || claimed[b as usize] {
+                    subgroup_safe = false;
+                }
+                claimed[a as usize] = true;
+                claimed[b as usize] = true;
                 smask |= 1 << a | 1 << b;
                 top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
             }
             i += 1;
+        }
+        if !subgroup_safe {
+            smask = 0;
+            top = 0;
         }
     }
 
@@ -907,6 +931,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         smask,
         top,
         has_rel_table,
+        subgroup_safe,
     })
 }
 
@@ -944,9 +969,10 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             }
             i += 1;
         }
-        // Transitive closure (at most 4 passes suffices for channel DAG depth).
+        // Transitive closure until fixed point (bounded by channel count `d.n`).
         let mut pass = 0;
-        while pass < 4 {
+        while pass < d.n {
+            let mut changed = false;
             let mut i = 0;
             while i < d.n {
                 let mut m = dep_mask[i];
@@ -957,8 +983,14 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
                     }
                     c += 1;
                 }
-                dep_mask[i] = m;
+                if m != dep_mask[i] {
+                    dep_mask[i] = m;
+                    changed = true;
+                }
                 i += 1;
+            }
+            if !changed {
+                break;
             }
             pass += 1;
         }
@@ -973,15 +1005,11 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             o.u32(e, if ty == 0x01 { 3 } else { 1 })?;
             o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
             o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
-            o.u32(e + 0x18, 0x1000)?; // FXP4.12 1.0
+            o.u32(e + 0x18, 0x1000)?; // FXP4.12 1.0 (+0x1c is 0 in stock V100 PCIe capture)
             o.u8(e + 0x30, vb.b(v + 14)?)?;
             o.u8(e + 0x31, vb.b(v + 15)?)?;
             if ty == 0x02 {
-                let dm = if d.has_rel_table && dep_mask[i] != 0 {
-                    dep_mask[i]
-                } else {
-                    3
-                };
+                let dm = if d.has_rel_table { dep_mask[i] } else { 3 };
                 o.u32(e + 0x20, dm)?;
             }
         }
@@ -989,14 +1017,15 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     }
 
     o.e32_header(0x28, pwr_device_slots(d.mask), d.mask, 0)?;
-    // Header extras verified against stock 580.178.04 super-surface capture (`0x203b0`):
+    // Header extras verified against stock 580.178.04 super-surface captures (`0x203b0`):
     // +0x0c = 2 (PWR_MONITOR_TYPE_2X), +0x12 = 100 (samplingPeriodms), +0x14 = 1,
-    // +0x18 = physicalChannelMask (type-1 channels), +0x1c = 0xff, +0x20..+0x24 = 5x 0xff.
+    // +0x18 = physicalChannelMask (type-1 channels: 0x03 SXM2, 0x833c PCIe),
+    // +0x1c = low-8 channel mask (`d.mask & 0xff`: 0x83 SXM2, 0xff PCIe), +0x20..+0x24 = 5x 0xff.
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
     o.u32(0x18, d.phys_mask)?;
-    o.u32(0x1c, 0xff)?;
+    o.u32(0x1c, d.mask & 0xff)?;
     let mut k = 0;
     while k < 5 {
         o.u8(0x20 + k, 0xff)?;
@@ -1013,7 +1042,7 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
         let mut j = 0;
         while j < d.rel_n {
             let r = rel_base + j * d.rel_es;
-            if vb.b(r)? != 0 {
+            if vb.b(r)? == 1 {
                 let ch = u32::from(vb.b(r + 1)?);
                 let weight = vb.u32(r + 2)?;
                 o.u32(sub + 0x10 + j * 0x40 + 4, ch)?;
@@ -1021,7 +1050,7 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             }
             j += 1;
         }
-    } else {
+    } else if d.subgroup_safe {
         let mut i = 0;
         while i < d.n {
             let v = d.t + d.hs + i * d.es;

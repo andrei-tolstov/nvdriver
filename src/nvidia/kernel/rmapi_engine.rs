@@ -5270,8 +5270,9 @@ impl LiveEnginePool {
         }
     }
 
-    /// Handles live PMU & MIG subdevice controls (`0x20802609`, `0x20802620`, `0x20802608`,
-    /// `0x20802607`, `0x20803801`) on an active `LiveEngine`.
+    /// Handles live PMU, MIG, and pre-GSP `NV_XVE` PEX utilization subdevice controls
+    /// (`0x20802609`, `0x20802620`, `0x20802608`, `0x20802607`, `0x20803801`,
+    /// `0x20801819`, `0x20801820`) on an active `LiveEngine`.
     /// Returns `Some(NvStatus)` if handled by the live engine, or `None` to fall through.
     #[inline(never)]
     pub fn handle_pmu_mig_control(
@@ -5331,7 +5332,10 @@ impl LiveEnginePool {
                 Some(NvStatus::OK)
             }
             // NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS (`_nv057451rm` -> `_nv017531rm`, 32 bytes)
-            0x2080_1819 if params.len() >= 32 => {
+            // Pre-GSP `NV_XVE` BAR0 `0x88a48..0x88a64` only; do not touch on GSP-RM architectures.
+            0x2080_1819
+                if params.len() >= 32 && !matches!(eng.arch_mode, EngineArchMode::GspRm(_)) =>
+            {
                 use nv_rs_core::gpu::pcie_bif::{pex_util_counter_reg, pex_util_decode_counter};
                 let mask = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
                 let mut i = 0usize;
@@ -5356,7 +5360,10 @@ impl LiveEnginePool {
                 Some(NvStatus::OK)
             }
             // NV2080_CTRL_CMD_BUS_CLEAR_PEX_UTIL_COUNTERS (`_nv057412rm` -> `_nv017147rm`, 4 bytes)
-            0x2080_1820 if params.len() >= 4 => {
+            // Pre-GSP `NV_XVE` BAR0 `0x88a44` only; do not write on GSP-RM architectures.
+            0x2080_1820
+                if params.len() >= 4 && !matches!(eng.arch_mode, EngineArchMode::GspRm(_)) =>
+            {
                 use nv_rs_core::gpu::pcie_bif::{PEX_UTIL_CLEAR_REG, pex_util_clear_bits};
                 let mask = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
                 let bits = pex_util_clear_bits(mask);
