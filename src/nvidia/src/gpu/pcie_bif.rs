@@ -282,6 +282,44 @@ impl PcieBifState {
     }
 }
 
+
+/// GV100/pre-GSP `NV_XVE` PEX utilization counter clear/control register (`_nv017147rm`).
+pub const PEX_UTIL_CLEAR_REG: u32 = 0x0008_8a44;
+
+/// Maps `NV2080_CTRL_BUS_PEX_UTIL_COUNTER_*` bit index (`0..7`) to `(bar0_offset, scale_1000)`.
+/// Derived directly from stock 580.178.04 `_nv017531rm` (`bifGetPexUtilCounters`).
+pub const fn pex_util_counter_reg(index: usize) -> Option<(u32, bool)> {
+    match index {
+        0 => Some((0x0008_8a48, true)),  // TX_BYTES (raw * 1000)
+        1 => Some((0x0008_8a4c, true)),  // RX_BYTES (raw * 1000)
+        2 => Some((0x0008_8a50, false)), // TX_L0
+        3 => Some((0x0008_8a54, false)), // RX_L0
+        4 => Some((0x0008_8a58, false)), // TX_L0S
+        5 => Some((0x0008_8a60, false)), // RX_L0S
+        6 => Some((0x0008_8a64, false)), // NON_L0_L0S
+        _ => None,
+    }
+}
+
+/// Decodes a raw 32-bit BAR0 PEX utilization counter register into the RM control output.
+pub const fn pex_util_decode_counter(raw: u32, scale_1000: bool) -> u32 {
+    if raw == u32::MAX || (raw >> 20) == 0xbad {
+        return 0;
+    }
+    let count = raw & 0x7fff_ffff;
+    if scale_1000 {
+        count.wrapping_mul(1000)
+    } else {
+        count
+    }
+}
+
+/// Maps `NV2080_CTRL_BUS_CLEAR_PEX_UTIL_COUNTERS` mask (`0x01..0x40`) to `BAR0[0x88a44]` clear bits
+/// (`_nv017147rm`: bits `1..7`).
+pub const fn pex_util_clear_bits(mask: u32) -> u32 {
+    (mask & 0x7f) << 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +652,28 @@ mod tests {
         assert!(res.is_some());
         assert_eq!(ok_bridge_tls, 3);
         assert_eq!(ok_regs.lcs2 & 0xf, 3);
+    }
+
+    #[test]
+    fn pex_util_counter_mapping_and_clear_bits_match_stock() {
+        assert_eq!(pex_util_counter_reg(0), Some((0x0008_8a48, true)));
+        assert_eq!(pex_util_counter_reg(1), Some((0x0008_8a4c, true)));
+        assert_eq!(pex_util_counter_reg(2), Some((0x0008_8a50, false)));
+        assert_eq!(pex_util_counter_reg(3), Some((0x0008_8a54, false)));
+        assert_eq!(pex_util_counter_reg(4), Some((0x0008_8a58, false)));
+        assert_eq!(pex_util_counter_reg(5), Some((0x0008_8a60, false)));
+        assert_eq!(pex_util_counter_reg(6), Some((0x0008_8a64, false)));
+        assert_eq!(pex_util_counter_reg(7), None);
+
+        assert_eq!(pex_util_decode_counter(0x8000_0005, true), 5000);
+        assert_eq!(pex_util_decode_counter(0x8000_0005, false), 5);
+        assert_eq!(pex_util_decode_counter(0xffff_ffff, true), 0);
+        assert_eq!(pex_util_decode_counter(0xbadf_1100, true), 0);
+
+        assert_eq!(pex_util_clear_bits(0x01), 0x02);
+        assert_eq!(pex_util_clear_bits(0x02), 0x04);
+        assert_eq!(pex_util_clear_bits(0x40), 0x80);
+        assert_eq!(pex_util_clear_bits(0x7f), 0xfe);
+        assert_eq!(pex_util_clear_bits(0xff00), 0);
     }
 }
