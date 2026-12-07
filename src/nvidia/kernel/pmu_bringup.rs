@@ -4108,15 +4108,7 @@ fn pmu_built_sequence(
         nv_rs_pmu_power_log(gpu_id, stage, a, b, c);
     };
     let Some((mask, count)) = gv100_pmu_tables::pwr_device_status_shape(vb) else {
-        // Diagnostic: raw PWR_DEVICE table shape + type breakdown so a refused
-        // multi-device table can be analyzed.
-        let (off, n, hs, es) = gv100_pmu_tables::pwr_device_table_diag(vb)
-            .unwrap_or((0xffff_ffff, 0xffff, 0xffff, 0xffff));
-        let (t1, t2, t2in) = gv100_pmu_tables::pwr_device_type_diag(vb)
-            .unwrap_or((0xffff, 0xffff, 0xffff));
-        log(2, 0xffff, (off & 0xffff) | ((n & 0xff) << 16), (hs & 0xff) | ((es & 0xff) << 8));
-        // Log type breakdown in a separate stage=9 line to avoid overloading stage=2.
-        unsafe { nv_rs_pmu_power_log(gpu_id, 9, t1, t2, t2in) };
+        log(2, 0xffff, 0, 0);
         return (0, 0);
     };
     log(2, mask, u32::from(count), 0);

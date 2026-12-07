@@ -7,42 +7,62 @@ file is the current entry point; go to the history file for detail on any item.
 ## Power-consumption display work (2026-12-07, branch `power-display`)
 
 Goal: make `nvidia-smi power.draw` / hwmon `power1_average` show **measured** power on a
-Tesla V100 PCIe 32GB (GV100, `0000:04:00.0`), no synthetic value. This card has no INA3221
-(`poll=0xdead`), so the only real source is the PMU `PWR_DEVICE` copy-out built from the VBIOS.
+Tesla V100 PCIe 32GB (GV100, `0000:04:00.0`, VBIOS `88.00.7E.00.03`), no synthetic value.
+This card has no INA3221 (`poll=0xdead`), so the only real source is the PMU `PWR_DEVICE`
+copy-out built from the VBIOS.
 
-Findings and changes (all offline-verified; live verification pending a host reboot):
+### Findings (live + REA, 2026-12-07)
 
 - **VBIOS BIT parse fix (`pmu_bringup.rs`):** `rom_bit::locate` now scans the **full** captured
-  PROM (not the image-list-truncated buffer), matching stock `_nv000892rm` @0x25a2a0 which scans
-  the whole PROM for the BIT header. `Vbios::new` receives the full image.
-- **Root cause of `power.draw = N/A` found via live diagnostics:** the refusal is **not** a parse
-  bug. Live log `stage=2 a=0xffff b=0x143e9f c=0x1606` decodes to PWR_DEVICE table at offset
-  `0x3e9f`, **n=20 devices**, header_size=6, entry_size=22. `pwr_devices`
-  (`gv100_pmu_tables.rs`) had a protective `if derived > 1 { return None; }` (from issue #136,
-  where a 4-type-2 PCIe board halted the PMU).
-- **REA of stock 580.178.04 (`rea-multidev` subagent):** the closed `nv-kernel.o_binary` contains
-  **no** multi-device PWR_DEVICE parser (proven by a full `.text` + `.rela.*` scan: 0 calls /
-  0 relocations into the `_nv060700rm`/`_nv060701rm`/`_nv060702rm`/`_nv016598rm`/`_nv016599rm`
-  family; those are HAL glue + a shared BOARDOBJGRP transport `_nv012207rm`). The one-entry-per-
-  input sub-group layout is sound **only when type-2 inputs do not collide**; a collision makes two
-  devices overwrite the same 0x40-byte sub-group slot, which is the #136 PMU halt.
-- **Fix (`gv100_pmu_tables.rs`):** replaced the blind `derived > 1` refusal with an input-collision
-  check — refuse only when two type-2 devices claim the same input index; disjoint inputs build the
-  group as before. Added `pwr_device_table_diag` / `pwr_device_type_diag` (pub) and a `stage=9`
-  bring-up log of the type breakdown for live diagnosis.
-- **Tests (`gv100_pmu_tables_tests.rs`):** `several_type_2_devices_with_disjoint_inputs_build`
-  (disjoint -> `Some((0x81, 7))`, colliding pair still `None`); updated `several_type_2_devices_are_refused`
-  doc to state the collision rationale.
-- **Validation:** `cargo test --workspace` 1935 passed / 0 failed; `make modules` green
-  (`check_kernel_module.py` passed); `tools/validate_all.sh --offline` 32 PASS, 3 FAIL all
-  environmental (`guest`/`guest_iommu` need `/dev/kvm`, absent; `result_gate` is a pre-existing
-  harness bug). No parity claim is made until the live run below.
+  PROM (not the image-list-truncated buffer), matching stock `_nv000892rm` @0x25a2a0. This was a
+  real bug but **not** the cause of `power.draw = N/A`.
+- **Root cause found via live diagnostics:** the refusal is in `pwr_devices`
+  (`gv100_pmu_tables.rs`). A temporary diagnostic build logged the PWR_DEVICE table shape:
+  offset `0x3e9f`, **n=20 devices**, header_size=6, entry_size=22, and a full type-2 dump:
+  - device 0: inputs (0, 2)
+  - device 1: inputs (1, 3)
+  - device 6: inputs (1, 2)  ← collides with device 1 (input 1) and device 0 (input 2)
+  - device 7: inputs (5, 6)
+  Four type-2 devices with **overlapping inputs** — exactly the #136 / #526 PCIe-board shape
+  (VBIOS `88.00.48.00.02` family). The one-entry-per-input sub-group layout would make devices 0/1/6
+  overwrite the same 0x40-byte slot, which halts the PMU.
+- **REA of stock 580.178.04:** the closed `nv-kernel.o_binary` contains **no** multi-device
+  PWR_DEVICE parser (proven by a full `.text` + `.rela.*` scan: 0 calls / 0 relocations into the
+  `_nv060700rm`/`_nv060701rm`/`_nv060702rm`/`_nv016598rm`/`_nv016599rm` family; those are HAL glue
+  + a shared BOARDOBJGRP transport `_nv012207rm`). There is **no stock reference** for the
+  multi-device layout, and #526 documents the PMU halt on exactly this board.
 
-**Pending (needs a host reboot — the loaded module becomes unremovable after each unload on this
-box):** reload with `v100_pmu_power=1`, confirm the nine SET + three copy-out complete (stage=4/5/7
-logs, `power.draw` in watts, `power1_average` in microwatts). If the live table turns out to have
-colliding type-2 inputs, the refusal stays and a different layout is required (no stock reference
-exists in this binary).
+### Change made
+
+- `gv100_pmu_tables.rs`: replaced the blind `derived > 1` refusal with an **input-collision check** —
+  refuse only when two type-2 devices claim the same input index; disjoint inputs build the group
+  as before. This is strictly more permissive than before (a hypothetical disjoint multi-type-2 board
+  would now work) while keeping the proven-hazardous collision case refused.
+- `gv100_pmu_tables_tests.rs`: `several_type_2_devices_with_disjoint_inputs_build` (disjoint ->
+  `Some((0x81, 7))`, colliding pair still `None`); updated `several_type_2_devices_are_refused` doc.
+- Diagnostic builds (temporary, not in this commit) captured the live table shape above.
+
+### Honest outcome
+
+**Measured power via PMU `PWR_DEVICE` is not safely achievable on this specific card.** Its VBIOS
+has four type-2 power devices sharing inputs; the only known sub-group layout for that shape halts
+the PMU, and stock 580.178.04 ships no multi-device parser to copy. Forcing a layout would risk a
+PMU fault (and on this box, with `panic_on_oops=1`, a kernel panic) for no guaranteed reading. The
+collision refusal is therefore the correct, safe behavior and is kept. `power.draw` stays `N/A`
+(honest "no sensor") rather than a fabricated value.
+
+A real reading would require either a stock/verified multi-device PWR_DEVICE layout from another
+source (a different board's super-surface dump, NVIDIA documentation, or the boardobj serializer
+artifact) — none is available in the analyzed binary.
+
+### Validation
+
+- `cargo test --workspace`: 1935 passed / 0 failed (before diag removal; pmu_tables 13/13 after).
+- `make modules`: green (`check_kernel_module.py` passed).
+- `tools/validate_all.sh --offline`: 32 PASS, 3 FAIL all environmental (`guest`/`guest_iommu` need
+  `/dev/kvm`, absent; `result_gate` is a pre-existing harness bug).
+- Live: module loads with `v100_pmu_power=1`, GPU healthy, no oops; power correctly reported as
+  unavailable (collision refusal), not synthesized.
 
 
 ## 0. Latest status (2026-12-01 19:46 UTC)

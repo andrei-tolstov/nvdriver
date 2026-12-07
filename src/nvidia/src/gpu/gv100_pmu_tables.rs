@@ -1114,53 +1114,6 @@ pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
     Some((d.mask, d.top))
 }
 
-/// Raw PWR_DEVICE table shape for diagnostics: `(table_offset, n, header_size, entry_size)`.
-/// None when slot 0x3c is absent or unremappable. Used only by the bring-up stage=2 log.
-pub fn pwr_device_table_diag(vb: &Vbios<'_>) -> Option<(u32, u32, u32, u32)> {
-    let t = vb.table(0x3c)?;
-    Some((
-        t as u32,
-        u32::from(vb.b(t + 3)?),
-        u32::from(vb.b(t + 1)?),
-        u32::from(vb.b(t + 2)?),
-    ))
-}
-
-/// Detailed PWR_DEVICE type breakdown for diagnostics.
-/// Returns `(type1_count, type2_count, first_type2_inputs_packed)` where
-/// `first_type2_inputs_packed = (a << 8) | b` for the first type-2 device found.
-/// None when slot 0x3c is absent.
-pub fn pwr_device_type_diag(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
-    let t = vb.table(0x3c)?;
-    let hs = usize::from(vb.b(t + 1)?);
-    let es = usize::from(vb.b(t + 2)?);
-    let n = usize::from(vb.b(t + 3)?);
-    if es < 16 || n > 32 {
-        return None;
-    }
-    let mut type1 = 0u32;
-    let mut type2 = 0u32;
-    let mut first_t2_inputs = 0u32;
-    let mut i = 0;
-    while i < n {
-        let v = t + hs + i * es;
-        match vb.b(v)? {
-            0x01 => type1 += 1,
-            0x02 => {
-                type2 += 1;
-                if type2 == 1 {
-                    let a = u32::from(vb.b(v + 14)?);
-                    let b = u32::from(vb.b(v + 15)?);
-                    first_t2_inputs = (a << 8) | b;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    Some((type1, type2, first_t2_inputs))
-}
-
 /// Byte `i` of the copy-out region for a [`pwr_device_status_shape`]: header
 /// `01 ff 28 00`, slots ([`pwr_device_slots`], as the SET group), mask; at 0xc10 (after 32 status
 /// slots of 0x60) the sub-group header `01 ff ff 00`, count, mask 0; zero elsewhere.
