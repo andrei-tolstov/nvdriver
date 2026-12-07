@@ -720,6 +720,11 @@ static void test_fan_channels_and_ext_motherboard_feed(void)
 
     /* Advancing past hwmon_ext_fan_ttl_ms expires external fan readings cleanly. */
     mock_jiffies += msecs_to_jiffies(8000);
+    {
+        u32 rpm = 99, pwm = 99;
+        CHECK(nv_rs_hwmon_get_fan(30, &rpm, &pwm) == 0 && rpm == 0 && pwm == 0,
+              "expired nv_rs_hwmon_get_fan returns 0 and clears stale bits");
+    }
     CHECK(read_fan_rpm() == -ENODATA, "expired ext_fan_rpm returns -ENODATA");
     CHECK(read_fan_pwm() == -ENODATA, "expired ext_fan_pct returns -ENODATA");
 
@@ -729,6 +734,11 @@ static void test_fan_channels_and_ext_motherboard_feed(void)
     CHECK(read_fan_rpm() == 1200, "re-armed fan1_input reads 1200");
     CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "-1\n", 3) == 3,
           "ext_fan_rpm -1 clears reading");
+    {
+        u32 rpm = 99, pwm = 99;
+        CHECK(nv_rs_hwmon_get_fan(30, &rpm, &pwm) == 0,
+              "cleared nv_rs_hwmon_get_fan returns 0");
+    }
     CHECK(read_fan_rpm() == -ENODATA, "cleared ext_fan_rpm returns -ENODATA");
 
     nv_rs_hwmon_unregister_dev(&mock_dev);

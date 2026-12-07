@@ -446,12 +446,25 @@ pub const fn pwm_u8_to_fxp16_16(pwm: u8) -> u32 {
     ((pwm as u32) * 0x1_0000 + 127) / 255
 }
 
+/// Zeroes `params[..len]` with explicit byte stores (avoiding `memset` in `#![no_std]` kernel).
+#[inline(always)]
+fn zero_bytes_no_memset(params: &mut [u8], len: usize) {
+    let n = len.min(params.len());
+    let mut i = 0usize;
+    while i < n {
+        params[i] = core::hint::black_box(0u8);
+        i += 1;
+    }
+}
+
 /// Encodes `NV2080_CTRL_CMD_FAN_COOLER_GET_INFO` (`0x2080_852e`, 528 B) for NVML.
-/// Offset `+0x00` holds `coolerMask` (verified from `libnvidia-ml.so.580.178.04`).
+/// Zeroes the header and `coolers[0]` entry before writing `coolerMask` at `+0x00`
+/// (verified from `libnvidia-ml.so.580.178.04`).
 pub fn encode_fan_cooler_info(params: &mut [u8], cooler_mask: u32) -> bool {
     if params.len() < LEN_FAN_COOLER_GET_INFO {
         return false;
     }
+    zero_bytes_no_memset(params, 0x40);
     wr32(params, 0x00, cooler_mask);
     true
 }
@@ -464,6 +477,7 @@ pub fn encode_fan_cooler_info(params: &mut [u8], cooler_mask: u32) -> bool {
 /// - `+0x10`: `coolers[0].levelMin` (UFXP16.16, `0`)
 /// - `+0x14`: `coolers[0].levelMax` (UFXP16.16, `0x10000` = 100%)
 /// - `+0x18`: `coolers[0].levelCurrent` (UFXP16.16, `0..=0x10000`)
+/// Zeroes header + `coolers[0]` (`0x00..0x3c`) so dirty caller buffers never leak stale fields.
 pub fn encode_fan_cooler_status(
     params: &mut [u8],
     rpm: Option<u32>,
@@ -476,6 +490,7 @@ pub fn encode_fan_cooler_status(
         Some(p) => pwm_u8_to_fxp16_16(p),
         None => 0,
     };
+    zero_bytes_no_memset(params, 0x3c);
     wr32(params, 0x00, 0x1);
     wr32(params, 0x04, 0x1);
     wr32(params, 0x0c, rpm.unwrap_or(0));
@@ -953,14 +968,17 @@ mod tests {
         assert_eq!(oob.fan_rpm, 0);
         assert_eq!(oob.fan_pwm, 255);
 
-        // NVML 0x2080_852e / 0x2080_852f encoding matches libnvidia-ml.so.580.178.04.
-        let mut info = vec![0u8; LEN_FAN_COOLER_GET_INFO];
+        // NVML 0x2080_852e / 0x2080_852f encoding matches libnvidia-ml.so.580.178.04
+        // and clears dirty caller bytes in header + coolers[0].
+        let mut info = vec![0xaau8; LEN_FAN_COOLER_GET_INFO];
         assert!(encode_fan_cooler_info(&mut info, 0x1));
         assert_eq!(rd32(&info, 0x00), Some(0x1));
+        assert_eq!(rd32(&info, 0x04), Some(0));
 
-        let mut st = vec![0u8; LEN_FAN_COOLER_GET_STATUS];
+        let mut st = vec![0xaau8; LEN_FAN_COOLER_GET_STATUS];
         assert!(encode_fan_cooler_status(&mut st, Some(1650), Some(140))); // ~55%
         assert_eq!(rd32(&st, 0x00), Some(0x1));
+        assert_eq!(rd32(&st, 0x08), Some(0));
         assert_eq!(rd32(&st, 0x0c), Some(1650));
         assert_eq!(rd32(&st, 0x10), Some(0));
         assert_eq!(rd32(&st, 0x14), Some(0x1_0000));

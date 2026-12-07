@@ -5379,7 +5379,10 @@ impl LiveEnginePool {
             // NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (`0x2080_852f`, 776 B):
             // Surface live cooling fan RPM/PWM (native or externally fed via hwmon ext_fan_*)
             // to NVML (`nvidia-smi` / `nvtop`). Falls through when no fresh fan telemetry exists.
-            0x2080_852e if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_INFO => {
+            0x2080_852e
+                if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_INFO
+                    && !matches!(eng.arch_mode, EngineArchMode::GspRm(_)) =>
+            {
                 #[cfg(not(test))]
                 {
                     unsafe extern "C" {
@@ -5399,7 +5402,10 @@ impl LiveEnginePool {
                 }
                 None
             }
-            0x2080_852f if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_STATUS => {
+            0x2080_852f
+                if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_STATUS
+                    && !matches!(eng.arch_mode, EngineArchMode::GspRm(_)) =>
+            {
                 #[cfg(not(test))]
                 {
                     use nv_rs_core::gpu::hwmon_telemetry::{

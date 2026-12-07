@@ -1076,21 +1076,29 @@ u32 nv_rs_hwmon_get_fan(u32 gpu_id, u32 *out_rpm, u32 *out_pwm)
                 spin_lock_irqsave(&slot->sample_lock, flags);
                 if (!READ_ONCE(slot->removing)) {
                     mask = (u32)atomic_read(&slot->valid_mask);
-                    if ((mask & NV_RS_HWMON_VALID_FAN_RPM) &&
-                        nv_rs_hwmon_channel_fresh(
-                            slot, NV_RS_HWMON_LIVE_FAN_RPM,
-                            slot->live_stamps[NV_RS_HWMON_LIVE_FAN_RPM])) {
-                        if (out_rpm)
-                            *out_rpm = (u32)atomic_read(&slot->fan_rpm);
-                        ret |= NV_RS_HWMON_VALID_FAN_RPM;
+                    if (mask & NV_RS_HWMON_VALID_FAN_RPM) {
+                        if (nv_rs_hwmon_channel_fresh(
+                                slot, NV_RS_HWMON_LIVE_FAN_RPM,
+                                slot->live_stamps[NV_RS_HWMON_LIVE_FAN_RPM])) {
+                            if (out_rpm)
+                                *out_rpm = (u32)atomic_read(&slot->fan_rpm);
+                            ret |= NV_RS_HWMON_VALID_FAN_RPM;
+                        } else {
+                            atomic_andnot(NV_RS_HWMON_VALID_FAN_RPM, &slot->valid_mask);
+                            slot->ext_fan_rpm_active = false;
+                        }
                     }
-                    if ((mask & NV_RS_HWMON_VALID_FAN_PWM) &&
-                        nv_rs_hwmon_channel_fresh(
-                            slot, NV_RS_HWMON_LIVE_FAN_PWM,
-                            slot->live_stamps[NV_RS_HWMON_LIVE_FAN_PWM])) {
-                        if (out_pwm)
-                            *out_pwm = (u32)atomic_read(&slot->fan_pwm);
-                        ret |= NV_RS_HWMON_VALID_FAN_PWM;
+                    if (mask & NV_RS_HWMON_VALID_FAN_PWM) {
+                        if (nv_rs_hwmon_channel_fresh(
+                                slot, NV_RS_HWMON_LIVE_FAN_PWM,
+                                slot->live_stamps[NV_RS_HWMON_LIVE_FAN_PWM])) {
+                            if (out_pwm)
+                                *out_pwm = (u32)atomic_read(&slot->fan_pwm);
+                            ret |= NV_RS_HWMON_VALID_FAN_PWM;
+                        } else {
+                            atomic_andnot(NV_RS_HWMON_VALID_FAN_PWM, &slot->valid_mask);
+                            slot->ext_fan_pwm_active = false;
+                        }
                     }
                 }
                 spin_unlock_irqrestore(&slot->sample_lock, flags);

@@ -267,6 +267,13 @@ def read_nvdriver_gpus(
     return gpus
 
 
+def sanitize_reading(reading: FanReading, max_valid_rpm: int = 10000) -> FanReading:
+    """Discard out-of-range tachometer glitch spikes consistently for CLI & daemon."""
+    if reading.rpm is not None and (reading.rpm < 0 or reading.rpm > max_valid_rpm):
+        return dataclasses.replace(reading, rpm=None, duty_pct=None, status="glitch")
+    return reading
+
+
 def select_fan(
     readings: Sequence[FanReading],
     sensor_priority: Sequence[str] = (),
@@ -275,13 +282,16 @@ def select_fan(
     """Select the primary cooling fan reading using an optional priority list.
 
     Readings above `max_valid_rpm` (e.g. 3-pin tachometer glitches like 19125 RPM
-    on Supermicro BMC) are ignored when selecting a live reading.
+    on Supermicro BMC) are sanitized to `rpm=None, status="glitch"` and ignored
+    when selecting a live reading.
     """
     if not readings:
         return None
 
+    cleaned = [sanitize_reading(r, max_valid_rpm=max_valid_rpm) for r in readings]
+
     def _is_valid(r: FanReading) -> bool:
-        return r.rpm is not None and 0 <= r.rpm <= max_valid_rpm
+        return r.rpm is not None
 
     if sensor_priority:
         fallback_match: Optional[FanReading] = None
@@ -289,7 +299,7 @@ def select_fan(
             w = wanted.strip().lower()
             if not w or w == "auto":
                 continue
-            for r in readings:
+            for r in cleaned:
                 candidates = {r.name.lower()}
                 if r.label:
                     candidates.add(r.label.lower())
@@ -303,13 +313,13 @@ def select_fan(
         if fallback_match is not None:
             return fallback_match
 
-    for r in readings:
+    for r in cleaned:
         if _is_valid(r) and r.rpm and r.rpm > 0:
             return r
-    for r in readings:
+    for r in cleaned:
         if _is_valid(r):
             return r
-    return readings[0]
+    return cleaned[0]
 
 
 def compute_duty_pct(reading: FanReading, max_rpm: Optional[int] = None) -> Optional[int]:

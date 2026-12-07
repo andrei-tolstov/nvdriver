@@ -69,6 +69,12 @@ class FanRpmPluginTests(unittest.TestCase):
         self.assertEqual(chosen_clean.name, "FAN5")
         self.assertEqual(chosen_clean.rpm, 1200)
 
+        # Single glitchy sensor is sanitized to rpm=None, status="glitch" (consistent in --once/--json).
+        only_glitch = fan_plugin.select_fan(glitchy[:1], sensor_priority=["FAN1"], max_valid_rpm=10000)
+        self.assertIsNotNone(only_glitch)
+        self.assertIsNone(only_glitch.rpm)
+        self.assertEqual(only_glitch.status, "glitch")
+
     def test_motherboard_hwmon_scan_and_nvdriver_publish_clear(self):
         with tempfile.TemporaryDirectory() as tmp:
             # Motherboard Super-I/O chip (nct6775)
