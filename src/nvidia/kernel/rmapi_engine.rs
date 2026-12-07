@@ -5330,6 +5330,44 @@ impl LiveEnginePool {
                 params[3] = b[3];
                 Some(NvStatus::OK)
             }
+            // NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS (`_nv057451rm` -> `_nv017531rm`, 32 bytes)
+            0x2080_1819 if params.len() >= 32 => {
+                use nv_rs_core::gpu::pcie_bif::{pex_util_counter_reg, pex_util_decode_counter};
+                let mask = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+                let mut i = 0usize;
+                while i < 7 {
+                    let val = if (mask & (1u32 << i)) != 0 {
+                        if let Some((reg, scale_1000)) = pex_util_counter_reg(i) {
+                            pex_util_decode_counter(eng.rd32(u64::from(reg)), scale_1000)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let b = val.to_le_bytes();
+                    let off = 4 + i * 4;
+                    params[off] = core::hint::black_box(b[0]);
+                    params[off + 1] = core::hint::black_box(b[1]);
+                    params[off + 2] = core::hint::black_box(b[2]);
+                    params[off + 3] = core::hint::black_box(b[3]);
+                    i += 1;
+                }
+                Some(NvStatus::OK)
+            }
+            // NV2080_CTRL_CMD_BUS_CLEAR_PEX_UTIL_COUNTERS (`_nv057412rm` -> `_nv017147rm`, 4 bytes)
+            0x2080_1820 if params.len() >= 4 => {
+                use nv_rs_core::gpu::pcie_bif::{PEX_UTIL_CLEAR_REG, pex_util_clear_bits};
+                let mask = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
+                let bits = pex_util_clear_bits(mask);
+                if bits != 0 {
+                    let cur = eng.rd32(u64::from(PEX_UTIL_CLEAR_REG));
+                    if cur != u32::MAX && (cur >> 20) != 0xbad {
+                        eng.wr32(u64::from(PEX_UTIL_CLEAR_REG), cur | bits);
+                    }
+                }
+                Some(NvStatus::OK)
+            }
             _ => None,
         }
     }
