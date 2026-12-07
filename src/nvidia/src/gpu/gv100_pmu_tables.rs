@@ -811,16 +811,13 @@ struct PwrDevices {
     hs: usize,
     es: usize,
     n: usize,
+    rel_es: usize,
+    rel_n: usize,
     mask: u32,
+    phys_mask: u32,
     smask: u32,
     top: u16,
-    /// False when two type-2 devices claim the same input index. The device-keyed
-    /// slots are still safe (each device owns its own slot; the input pair lives in
-    /// the slot at +0x30/+0x31), but the input-keyed sub-group would overwrite one
-    /// 0x40-byte entry per shared input, so it must be skipped. The stock 580.178.04
-    /// super-surface capture of exactly this board (mask 0x83ff) contains the slots
-    /// and NO sub-group, which is the layout we then emit.
-    subgroup_safe: bool,
+    has_rel_table: bool,
 }
 
 fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
@@ -830,57 +827,143 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         usize::from(vb.b(t + 2)?),
         usize::from(vb.b(t + 3)?),
     );
-    if es < 16 || n > 32 {
+    if hs < 4 || es < 16 || n > 32 {
         return None;
     }
-    let (mut mask, mut smask, mut top) = (0u32, 0u32, 0u16);
-    // Input indices already claimed by a type-2 device. The input-keyed sub-group writes
-    // one 0x40-byte entry per input index, so two type-2 devices sharing an input would
-    // overwrite each other's entry — the case that halted the PMU on the #136 board. The
-    // device-keyed slots are unaffected (each device owns its slot, input pair at
-    // +0x30/+0x31), so on a collision we still build the slots but skip the sub-group.
-    // The stock 580.178.04 super-surface capture of the #136/#526 board (mask 0x83ff,
-    // four type-2 devices with overlapping inputs) contains exactly the slots and no
-    // sub-group, which is the layout emitted here when subgroup_safe is false.
-    let mut claimed = [false; 32];
-    let mut subgroup_safe = true;
+    let (rel_es, rel_n) = if hs >= 6 {
+        (usize::from(vb.b(t + 4)?), usize::from(vb.b(t + 5)?))
+    } else {
+        (0, 0)
+    };
+    if rel_n > 32 {
+        return None;
+    }
+
+    let (mut mask, mut phys_mask) = (0u32, 0u32);
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
         match vb.b(v)? {
-            0x01 => mask |= 1 << i,
+            0x01 => {
+                mask |= 1 << i;
+                phys_mask |= 1 << i;
+            }
             0x02 => {
                 mask |= 1 << i;
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
                 if a >= 32 || b >= 32 {
                     return None;
                 }
-                if claimed[a as usize] || claimed[b as usize] {
-                    subgroup_safe = false;
-                }
-                claimed[a as usize] = true;
-                claimed[b as usize] = true;
-                smask |= 1 << a | 1 << b;
-                top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
             }
             _ => {}
         }
         i += 1;
     }
+
+    // Power Topology Table 2.0 (`6b` header + `n` channels + `rel_n` `2b1d` relationships).
+    // When `rel_es >= 6 && rel_n > 0`, the sub-group at `0x30 + 32*0x150` is populated
+    // directly from the VBIOS PWR_CHRELATIONSHIP entries (`type`, `chIdx`, `weight`).
+    let (mut smask, mut top) = (0u32, 0u16);
+    let has_rel_table = rel_es >= 6 && rel_n > 0;
+    if has_rel_table {
+        let rel_base = t + hs + n * es;
+        let mut j = 0;
+        while j < rel_n {
+            let r = rel_base + j * rel_es;
+            if vb.b(r)? != 0 {
+                let ch = vb.b(r + 1)?;
+                if ch >= 32 {
+                    return None;
+                }
+                smask |= 1 << j;
+                top = (j as u16) + 1;
+            }
+            j += 1;
+        }
+    } else {
+        // Fallback for synthetic VBIOS tables without a trailing relationship section:
+        // derive sub-group indices from type-2 `(first, last)` pairs when disjoint.
+        let mut i = 0;
+        while i < n {
+            let v = t + hs + i * es;
+            if vb.b(v)? == 0x02 {
+                let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
+                smask |= 1 << a | 1 << b;
+                top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
+            }
+            i += 1;
+        }
+    }
+
     Some(PwrDevices {
         t,
         hs,
         es,
         n,
+        rel_es,
+        rel_n,
         mask,
+        phys_mask,
         smask,
         top,
-        subgroup_safe,
+        has_rel_table,
     })
 }
 
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let d = pwr_devices(vb)?;
+
+    // Build direct relationship channel indices for computing transitive `dependentChMask`
+    // (`+0x20`) of type-2 (SUMMATION) channels, matching stock 580.178.04 capture.
+    let mut rel_ch = [0xffu8; 32];
+    if d.has_rel_table {
+        let rel_base = d.t + d.hs + d.n * d.es;
+        let mut j = 0;
+        while j < d.rel_n {
+            let r = rel_base + j * d.rel_es;
+            if vb.b(r)? != 0 {
+                rel_ch[j] = vb.b(r + 1)?;
+            }
+            j += 1;
+        }
+    }
+    let mut dep_mask = [0u32; 32];
+    if d.has_rel_table {
+        let mut i = 0;
+        while i < d.n {
+            let v = d.t + d.hs + i * d.es;
+            if vb.b(v)? == 0x02 {
+                let (first, last) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
+                let mut j = first;
+                while j <= last && j < d.rel_n {
+                    if rel_ch[j] < 32 {
+                        dep_mask[i] |= 1u32 << rel_ch[j];
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        // Transitive closure (at most 4 passes suffices for channel DAG depth).
+        let mut pass = 0;
+        while pass < 4 {
+            let mut i = 0;
+            while i < d.n {
+                let mut m = dep_mask[i];
+                let mut c = 0;
+                while c < d.n {
+                    if (m & (1u32 << c)) != 0 {
+                        m |= dep_mask[c];
+                    }
+                    c += 1;
+                }
+                dep_mask[i] = m;
+                i += 1;
+            }
+            pass += 1;
+        }
+    }
+
     let mut i = 0;
     while i < d.n {
         let v = d.t + d.hs + i * d.es;
@@ -890,40 +973,55 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             o.u32(e, if ty == 0x01 { 3 } else { 1 })?;
             o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
             o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
-            o.u32(e + 0x18, 0x1000)?; // [O] FXP4.12 1.0, source unknown
-            o.u32(e + 0x1c, u32::from(vb.b(v + 10)?))?;
+            o.u32(e + 0x18, 0x1000)?; // FXP4.12 1.0
             o.u8(e + 0x30, vb.b(v + 14)?)?;
             o.u8(e + 0x31, vb.b(v + 15)?)?;
             if ty == 0x02 {
-                o.u32(e + 0x20, 3)?; // [O] unexplained
+                let dm = if d.has_rel_table && dep_mask[i] != 0 {
+                    dep_mask[i]
+                } else {
+                    3
+                };
+                o.u32(e + 0x20, dm)?;
             }
         }
         i += 1;
     }
+
     o.e32_header(0x28, pwr_device_slots(d.mask), d.mask, 0)?;
-    // Header extras: +0x18 device count, +0x1c device mask (derived); +0x0c = 2,
-    // +0x12 = 100, +0x14 = 1 and five 0xff (named-device indices, unset) are [O].
+    // Header extras verified against stock 580.178.04 super-surface capture (`0x203b0`):
+    // +0x0c = 2 (PWR_MONITOR_TYPE_2X), +0x12 = 100 (samplingPeriodms), +0x14 = 1,
+    // +0x18 = physicalChannelMask (type-1 channels), +0x1c = 0xff, +0x20..+0x24 = 5x 0xff.
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
-    o.u32(0x18, d.mask.count_ones())?;
-    o.u32(0x1c, d.mask)?;
+    o.u32(0x18, d.phys_mask)?;
+    o.u32(0x1c, 0xff)?;
     let mut k = 0;
     while k < 5 {
         o.u8(0x20 + k, 0xff)?;
         k += 1;
     }
-    // Sub-group after the 32 device slots: the inputs of each type-2 (derived) device,
-    // bytes 14 / 15 weighted -1.0 / +1.0 (FXP4.12). [O] one card; [D] PMU firmware
-    // 0x17a0f halts when this header's type byte does not match.
-    //
-    // The sub-group is input-keyed: one 0x40-byte entry per input index. When two
-    // type-2 devices share an input the entries collide and the PMU halts (the #136
-    // board). The stock 580.178.04 capture of that board shows the slots WITHOUT a
-    // sub-group, so on a collision we emit only the device-keyed slots and skip the
-    // sub-group entirely — matching the stock layout byte for byte.
-    if d.subgroup_safe {
-        let sub = 0x30 + 32 * 0x150;
+
+    // Sub-group after the 32 channel slots (`0x30 + 32*0x150 = 0x2a30`, surface `0x22de0`):
+    // PWR_CHRELATIONSHIP table. Stock 580.178.04 populates it from the VBIOS relationship
+    // entries (`2b1d`: u8 type, u8 chIdx, i32 weight FXP4.12); PMU firmware 0x17a0f/0x17b3a
+    // halts if this header (`01 ff ff 00`) is missing.
+    let sub = 0x30 + 32 * 0x150;
+    if d.has_rel_table {
+        let rel_base = d.t + d.hs + d.n * d.es;
+        let mut j = 0;
+        while j < d.rel_n {
+            let r = rel_base + j * d.rel_es;
+            if vb.b(r)? != 0 {
+                let ch = u32::from(vb.b(r + 1)?);
+                let weight = vb.u32(r + 2)?;
+                o.u32(sub + 0x10 + j * 0x40 + 4, ch)?;
+                o.u32(sub + 0x10 + j * 0x40 + 8, weight)?;
+            }
+            j += 1;
+        }
+    } else {
         let mut i = 0;
         while i < d.n {
             let v = d.t + d.hs + i * d.es;
@@ -935,14 +1033,10 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             }
             i += 1;
         }
-        o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
-        o.u16(sub + 4, d.top)?; // [O] count = highest index + 1
-        o.u32(sub + 8, d.smask)
-    } else {
-        // No sub-group: the device-keyed slots above carry the input pairs at
-        // +0x30/+0x31, which is exactly what the stock capture shows for this board.
-        Some(())
     }
+    o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
+    o.u16(sub + 4, d.top)?;
+    o.u32(sub + 8, d.smask)
 }
 
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
