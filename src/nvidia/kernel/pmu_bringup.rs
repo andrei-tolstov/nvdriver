@@ -3891,6 +3891,8 @@ struct PmuVbios {
     bit: u32,
     base: u32,
     expansion: u32,
+    /// 'P' token version found at `bit` (0 = none in the scanned span); logged at stage=2.
+    p_version: u32,
 }
 #[cfg(not(nv_rs_edu_guest))]
 impl PmuVbios {
@@ -3938,16 +3940,34 @@ fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
             .map(|e| (e.relative_offset, e.bytes, e.code_type)),
     );
     let len = (end as usize).min(rom::GV100_MAX_BYTES);
-    let bit = match rom_bit::locate(&buf[..len], 0) {
+    // Stock `_nv000892rm` scans the ENTIRE PROM object for the BIT header, not just the
+    // image-list span: on boards whose BIT 'P' v2 token or 'P' data lives past the last
+    // PDE entry, an image-list-truncated scan finds nothing (stage=2 on V100-PCIe).
+    let bit = match rom_bit::locate(buf, 0) {
         Ok(found) if found.status == NvStatus::OK => found.offset,
         _ => return Err(6),
     };
+    // 'P' token version near the BIT header, for the stage=2 diagnostic only.
+    let mut p_version = 0u32;
+    let hdr_size = *buf.get(bit as usize + 8).unwrap_or(&0) as usize;
+    let tok_size = *buf.get(bit as usize + 9).unwrap_or(&0) as usize;
+    let tok_count = *buf.get(bit as usize + 10).unwrap_or(&0) as usize;
+    if (6..=7).contains(&tok_size) {
+        for i in 0..tok_count {
+            let t = bit as usize + hdr_size + tok_size * i;
+            if *buf.get(t).unwrap_or(&0) == 0x50 {
+                p_version = u32::from(*buf.get(t + 1).unwrap_or(&0));
+                break;
+            }
+        }
+    }
     Ok(PmuVbios {
         image,
         len,
         bit,
         base,
         expansion,
+        p_version,
     })
 }
 
@@ -4088,7 +4108,15 @@ fn pmu_built_sequence(
         nv_rs_pmu_power_log(gpu_id, stage, a, b, c);
     };
     let Some((mask, count)) = gv100_pmu_tables::pwr_device_status_shape(vb) else {
-        log(2, 0xffff, 0, 0);
+        // Diagnostic: raw PWR_DEVICE table shape + type breakdown so a refused
+        // multi-device table can be analyzed.
+        let (off, n, hs, es) = gv100_pmu_tables::pwr_device_table_diag(vb)
+            .unwrap_or((0xffff_ffff, 0xffff, 0xffff, 0xffff));
+        let (t1, t2, t2in) = gv100_pmu_tables::pwr_device_type_diag(vb)
+            .unwrap_or((0xffff, 0xffff, 0xffff));
+        log(2, 0xffff, (off & 0xffff) | ((n & 0xff) << 16), (hs & 0xff) | ((es & 0xff) << 8));
+        // Log type breakdown in a separate stage=9 line to avoid overloading stage=2.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 9, t1, t2, t2in) };
         return (0, 0);
     };
     log(2, mask, u32::from(count), 0);
@@ -4161,7 +4189,19 @@ fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
         captured.base,
         captured.expansion,
     ) else {
-        unsafe { nv_rs_pmu_power_log(gpu_id, 2, 0xffff, 1, 0) };
+        // Diagnostics: packed len + BIT header fields (header_size, token_size, token
+        // count) in `a`; base/expansion summary in `b`. Tells a truncated image, a
+        // misaligned catalog, or a version-1 'P' token apart on the next stage=2.
+        let img = captured.bytes();
+        let b = captured.bit as usize;
+        let hdr = |i: usize| img.get(b + i).copied().unwrap_or(0) as u32;
+        let packed = (captured.len as u32).min(0xff_ffff) |
+            (hdr(8) << 24) |
+            (hdr(9) << 16) |
+            (hdr(10) << 8);
+        let summary = captured.base.min(0x0fff_ffff) |
+            (captured.p_version.min(0xf) << 28);
+        unsafe { nv_rs_pmu_power_log(gpu_id, 2, 0xffff, packed, summary) };
         return;
     };
     let saved = *field!(io, budget);

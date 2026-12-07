@@ -330,8 +330,9 @@ fn pwr_device_header_count_is_derived_from_the_table() {
     assert_eq!(hdr[8..12], 0x8081u32.to_le_bytes());
 }
 
-/// The #136 PCIe board: four type-2 devices sharing inputs 1 and 2. The sub-group layout
-/// for that has no stock reference, so both the SET group and the copy-out shape refuse it.
+/// The #136 PCIe board: four type-2 devices sharing inputs 1 and 2. Two of them collide
+/// (device 6 re-uses input 1, already claimed by device 1), so both the SET group and the
+/// copy-out shape refuse it: a shared sub-group slot would overwrite another device's entry.
 #[test]
 fn several_type_2_devices_are_refused() {
     let rom = rom_with_pwr_devices(
@@ -339,6 +340,24 @@ fn several_type_2_devices_are_refused() {
         &[(0, 0, 2), (1, 1, 3), (6, 1, 2), (7, 5, 6)],
     );
     assert_eq!(pwr_device_header(&rom), None);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert_eq!(pwr_device_status_shape(&vb), None);
+}
+
+/// Several type-2 devices whose inputs are disjoint build fine: each input maps to its own
+/// sub-group slot, so no entry is overwritten. This is the safe multi-device case (REA:
+/// stock has no multi-device parser, but the one-entry-per-input layout is sound when the
+/// inputs do not collide).
+#[test]
+fn several_type_2_devices_with_disjoint_inputs_build() {
+    // Devices 0 and 7 are type 2; inputs (0,2) and (5,6) share nothing.
+    let rom = rom_with_pwr_devices(&[2, 0, 0, 0, 0, 0, 0, 2], &[(0, 0, 2), (7, 5, 6)]);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    // mask: type-2 at index 0 and 7 -> 0x81; top = highest input + 1 = 7.
+    assert_eq!(pwr_device_status_shape(&vb), Some((0x81, 7)));
+
+    // A colliding pair is still refused even when the rest is disjoint.
+    let rom = rom_with_pwr_devices(&[2, 0, 0, 0, 0, 0, 0, 2], &[(0, 0, 2), (7, 2, 6)]);
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_device_status_shape(&vb), None);
 }

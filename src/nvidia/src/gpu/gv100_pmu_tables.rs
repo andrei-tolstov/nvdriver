@@ -826,7 +826,11 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     if es < 16 || n > 32 {
         return None;
     }
-    let (mut mask, mut smask, mut top, mut derived) = (0u32, 0u32, 0u16, 0u32);
+    let (mut mask, mut smask, mut top) = (0u32, 0u32, 0u16);
+    // Input indices already claimed by a type-2 device. The sub-group layout writes one
+    // 0x40-byte entry per input index, so two type-2 devices sharing an input would
+    // overwrite each other's entry — the case that halted the PMU on the #136 board.
+    let mut claimed = [false; 32];
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
@@ -834,24 +838,24 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             0x01 => mask |= 1 << i,
             0x02 => {
                 mask |= 1 << i;
-                derived += 1;
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
                 if a >= 32 || b >= 32 {
                     return None;
                 }
+                // Refuse only on an input collision between type-2 devices: that is the
+                // proven-hazardous layout. Disjoint inputs map to disjoint sub-group slots
+                // and are safe to build.
+                if claimed[a as usize] || claimed[b as usize] {
+                    return None;
+                }
+                claimed[a as usize] = true;
+                claimed[b as usize] = true;
                 smask |= 1 << a | 1 << b;
                 top = top.max(u16::from(a) + 1).max(u16::from(b) + 1);
             }
             _ => {}
         }
         i += 1;
-    }
-    // [O] The sub-group layout (one entry per input index) was matched on a board with a
-    // single type-2 device. A table with several (one PCIe board in #136 has four, sharing
-    // inputs) has no stock reference, and the PMU halted on it, so refuse it: no power
-    // reading rather than a PMU fault.
-    if derived > 1 {
-        return None;
     }
     Some(PwrDevices {
         t,
@@ -1108,6 +1112,53 @@ pub fn pwr_device_slots(mask: u32) -> u16 {
 pub fn pwr_device_status_shape(vb: &Vbios<'_>) -> Option<(u32, u16)> {
     let d = pwr_devices(vb)?;
     Some((d.mask, d.top))
+}
+
+/// Raw PWR_DEVICE table shape for diagnostics: `(table_offset, n, header_size, entry_size)`.
+/// None when slot 0x3c is absent or unremappable. Used only by the bring-up stage=2 log.
+pub fn pwr_device_table_diag(vb: &Vbios<'_>) -> Option<(u32, u32, u32, u32)> {
+    let t = vb.table(0x3c)?;
+    Some((
+        t as u32,
+        u32::from(vb.b(t + 3)?),
+        u32::from(vb.b(t + 1)?),
+        u32::from(vb.b(t + 2)?),
+    ))
+}
+
+/// Detailed PWR_DEVICE type breakdown for diagnostics.
+/// Returns `(type1_count, type2_count, first_type2_inputs_packed)` where
+/// `first_type2_inputs_packed = (a << 8) | b` for the first type-2 device found.
+/// None when slot 0x3c is absent.
+pub fn pwr_device_type_diag(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
+    let t = vb.table(0x3c)?;
+    let hs = usize::from(vb.b(t + 1)?);
+    let es = usize::from(vb.b(t + 2)?);
+    let n = usize::from(vb.b(t + 3)?);
+    if es < 16 || n > 32 {
+        return None;
+    }
+    let mut type1 = 0u32;
+    let mut type2 = 0u32;
+    let mut first_t2_inputs = 0u32;
+    let mut i = 0;
+    while i < n {
+        let v = t + hs + i * es;
+        match vb.b(v)? {
+            0x01 => type1 += 1,
+            0x02 => {
+                type2 += 1;
+                if type2 == 1 {
+                    let a = u32::from(vb.b(v + 14)?);
+                    let b = u32::from(vb.b(v + 15)?);
+                    first_t2_inputs = (a << 8) | b;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some((type1, type2, first_t2_inputs))
 }
 
 /// Byte `i` of the copy-out region for a [`pwr_device_status_shape`]: header

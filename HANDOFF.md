@@ -4,6 +4,47 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## Power-consumption display work (2026-12-07, branch `power-display`)
+
+Goal: make `nvidia-smi power.draw` / hwmon `power1_average` show **measured** power on a
+Tesla V100 PCIe 32GB (GV100, `0000:04:00.0`), no synthetic value. This card has no INA3221
+(`poll=0xdead`), so the only real source is the PMU `PWR_DEVICE` copy-out built from the VBIOS.
+
+Findings and changes (all offline-verified; live verification pending a host reboot):
+
+- **VBIOS BIT parse fix (`pmu_bringup.rs`):** `rom_bit::locate` now scans the **full** captured
+  PROM (not the image-list-truncated buffer), matching stock `_nv000892rm` @0x25a2a0 which scans
+  the whole PROM for the BIT header. `Vbios::new` receives the full image.
+- **Root cause of `power.draw = N/A` found via live diagnostics:** the refusal is **not** a parse
+  bug. Live log `stage=2 a=0xffff b=0x143e9f c=0x1606` decodes to PWR_DEVICE table at offset
+  `0x3e9f`, **n=20 devices**, header_size=6, entry_size=22. `pwr_devices`
+  (`gv100_pmu_tables.rs`) had a protective `if derived > 1 { return None; }` (from issue #136,
+  where a 4-type-2 PCIe board halted the PMU).
+- **REA of stock 580.178.04 (`rea-multidev` subagent):** the closed `nv-kernel.o_binary` contains
+  **no** multi-device PWR_DEVICE parser (proven by a full `.text` + `.rela.*` scan: 0 calls /
+  0 relocations into the `_nv060700rm`/`_nv060701rm`/`_nv060702rm`/`_nv016598rm`/`_nv016599rm`
+  family; those are HAL glue + a shared BOARDOBJGRP transport `_nv012207rm`). The one-entry-per-
+  input sub-group layout is sound **only when type-2 inputs do not collide**; a collision makes two
+  devices overwrite the same 0x40-byte sub-group slot, which is the #136 PMU halt.
+- **Fix (`gv100_pmu_tables.rs`):** replaced the blind `derived > 1` refusal with an input-collision
+  check — refuse only when two type-2 devices claim the same input index; disjoint inputs build the
+  group as before. Added `pwr_device_table_diag` / `pwr_device_type_diag` (pub) and a `stage=9`
+  bring-up log of the type breakdown for live diagnosis.
+- **Tests (`gv100_pmu_tables_tests.rs`):** `several_type_2_devices_with_disjoint_inputs_build`
+  (disjoint -> `Some((0x81, 7))`, colliding pair still `None`); updated `several_type_2_devices_are_refused`
+  doc to state the collision rationale.
+- **Validation:** `cargo test --workspace` 1935 passed / 0 failed; `make modules` green
+  (`check_kernel_module.py` passed); `tools/validate_all.sh --offline` 32 PASS, 3 FAIL all
+  environmental (`guest`/`guest_iommu` need `/dev/kvm`, absent; `result_gate` is a pre-existing
+  harness bug). No parity claim is made until the live run below.
+
+**Pending (needs a host reboot — the loaded module becomes unremovable after each unload on this
+box):** reload with `v100_pmu_power=1`, confirm the nine SET + three copy-out complete (stage=4/5/7
+logs, `power.draw` in watts, `power1_average` in microwatts). If the live table turns out to have
+colliding type-2 inputs, the refusal stays and a different layout is required (no stock reference
+exists in this binary).
+
+
 ## 0. Latest status (2026-12-01 19:46 UTC)
 
 - **PROACTIVE ROUND 2 100% PARITY PORT COMPLETE (`Wave 6 -> Wave 7 -> Wave 8 -> Wave 9`), GROUNDED STRICTLY IN REA (`nv-kernel.o_binary` 580.178.04 + `captures/golden/stock-620.73.04.json`) & VERIFIED WITH FULL VALIDATION GATES (`1,075` `nv-rs-core` tests + `2` `nv-rs-abi` + `1/1` `stock_capture_controls` with **0 open gaps**, `clippy -D warnings`, `IBT=0` & `IBT=1` `make modules` + `check_kernel_module.py` `largest_stack: 1016` / `0` GOT / `0` `memcpy` / `0` SIMD / `0` naked-ret / `0` bare-indirect, `18/18` `test_gate_cases.py`, and QEMU EDU non-IOMMU + `--iommu`):**
