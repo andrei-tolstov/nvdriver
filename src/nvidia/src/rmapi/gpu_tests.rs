@@ -9867,30 +9867,38 @@ fn gv100_pcie_fallback_and_vbios_pwr_limits_override() {
 
     let mut sxm2 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     assert_eq!(sxm2.power_limit_mw, 300_000);
-    sxm2.set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
-        min_mw: 100_000,
-        default_mw: 250_000,
-        max_mw: 250_000,
-    });
+    sxm2.set_vbios_pwr_limits(
+        crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 100_000,
+            default_mw: 250_000,
+            max_mw: 250_000,
+        },
+        false,
+    );
     assert_eq!(sxm2.power_limit_mw, 250_000);
     assert_eq!(sxm2.pwr_limits().max_mw, 250_000);
 
-    // A user-chosen limit within the new VBIOS envelope is preserved.
-    sxm2.power_limit_mw = 200_000;
-    sxm2.set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
-        min_mw: 100_000,
-        default_mw: 250_000,
-        max_mw: 260_000,
-    });
-    assert_eq!(sxm2.power_limit_mw, 200_000);
+    // An explicit operator limit equal to the previous default is preserved when valid.
+    sxm2.set_vbios_pwr_limits(
+        crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 100_000,
+            default_mw: 225_000,
+            max_mw: 260_000,
+        },
+        true,
+    );
+    assert_eq!(sxm2.power_limit_mw, 250_000);
 
     // Malformed bounds (min > max) are ignored without panicking.
-    sxm2.set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
-        min_mw: 300_000,
-        default_mw: 250_000,
-        max_mw: 200_000,
-    });
-    assert_eq!(sxm2.power_limit_mw, 200_000);
+    sxm2.set_vbios_pwr_limits(
+        crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 300_000,
+            default_mw: 250_000,
+            max_mw: 200_000,
+        },
+        false,
+    );
+    assert_eq!(sxm2.power_limit_mw, 250_000);
     assert_eq!(sxm2.pwr_limits().max_mw, 260_000);
 }
 

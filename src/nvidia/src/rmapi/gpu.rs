@@ -3118,10 +3118,16 @@ impl GpuFacts {
             crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
         })
     }
-    /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. If `power_limit_mw`
-    /// is still at the pre-VBIOS fallback default, updates it to `limits.default_mw`;
-    /// otherwise clamps it into `[limits.min_mw, limits.max_mw]`. Ignores malformed bounds.
-    pub fn set_vbios_pwr_limits(&mut self, limits: crate::rmapi::nvml_ctrl::PwrLimits) {
+    /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. When no explicit user
+    /// override is active (`!has_user_override`) and `power_limit_mw` is still at the
+    /// previous default, updates it to `limits.default_mw`; otherwise preserves an explicit
+    /// operator setting within `[limits.min_mw, limits.max_mw]` (clamping only if out of
+    /// range). Ignores malformed bounds.
+    pub fn set_vbios_pwr_limits(
+        &mut self,
+        limits: crate::rmapi::nvml_ctrl::PwrLimits,
+        has_user_override: bool,
+    ) {
         if limits.min_mw == 0
             || limits.min_mw > limits.default_mw
             || limits.default_mw > limits.max_mw
@@ -3130,7 +3136,7 @@ impl GpuFacts {
         }
         let prev_default = self.pwr_limits().default_mw;
         self.vbios_pwr_limits = Some(limits);
-        if self.power_limit_mw == prev_default {
+        if !has_user_override && self.power_limit_mw == prev_default {
             self.power_limit_mw = limits.default_mw;
         } else {
             self.power_limit_mw = self.power_limit_mw.clamp(limits.min_mw, limits.max_mw);
