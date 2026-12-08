@@ -2937,6 +2937,33 @@ fn gpu_vbios_power_limits(gpu_id: u32) -> Option<nv_rs_core::rmapi::nvml_ctrl::P
     }
 }
 
+/// Clears cached VBIOS `PWR_POLICY` limits for `gpu_id` (used on GPU removal and when
+/// VBIOS capture fails or is skipped so a board at the same PCI address never inherits
+/// a removed board's envelope).
+#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
+#[inline]
+pub(crate) fn clear_gpu_vbios_power_limits(gpu_id: u32) {
+    if let Some(slot) = power_limit_slot(gpu_id, false) {
+        slot.vbios_max_mw.store(0, Ordering::Release);
+        slot.vbios_min_mw.store(0, Ordering::Relaxed);
+        slot.vbios_default_mw.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Effective power cap in mW to publish in telemetry updates: nonzero user `-pl` override
+/// when set, otherwise the captured VBIOS `PWR_POLICY` default (or `0` when absent).
+#[inline]
+pub(crate) fn gpu_reported_power_cap_mw(gpu_id: u32) -> u32 {
+    let user_lim = gpu_power_limit_mw(gpu_id);
+    if user_lim != 0 {
+        user_lim
+    } else {
+        gpu_vbios_power_limits(gpu_id)
+            .map(|l| l.default_mw)
+            .unwrap_or(0)
+    }
+}
+
 /// Effective default power cap in mW for `PowerCapGovernor`: VBIOS `PWR_POLICY` rated
 /// limit when available, otherwise the legacy 300 W GV100 SXM2 default.
 #[inline]
@@ -3270,6 +3297,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).detach_with(&mut KernelOs, gpu_id);
         // and the control files' attachments of it, which a GPU added later at this address would inherit
         (&mut *node).forget_attachments(gpu_id);
+        clear_gpu_vbios_power_limits(gpu_id);
+        set_gpu_power_limit_mw(gpu_id, 0);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => 0,
             Err(error) => error,
@@ -4253,11 +4282,39 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 {
                     if matches!(
                         cmd,
-                        0x2080_a618 | 0x2080_a619 | 0x2080_a61a | 0x2080_e61d | 0x2080_e61e
+                        0x2080_a618
+                            | 0x2080_a619
+                            | 0x2080_a61a
+                            | 0x2080_a61d
+                            | 0x2080_a61f
+                            | 0x2080_e61d
+                            | 0x2080_e61e
                     ) {
                         if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
                             if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
+                                let before_mw = f.power_limit_mw;
                                 f.set_vbios_pwr_limits(limits);
+                                if f.power_limit_mw != before_mw
+                                    && gpu_power_limit_mw(target_gpu) != 0
+                                {
+                                    // Keep PowerCapGovernor and hwmon/rmapi in sync if an
+                                    // existing user cap was clamped by the VBIOS envelope.
+                                    set_gpu_power_limit_mw(target_gpu, f.power_limit_mw);
+                                    unsafe extern "C" {
+                                        fn nv_rs_rmapi_set_power_cap_mw(
+                                            gpu_id: u32,
+                                            power_cap_mw: u32,
+                                        );
+                                        fn nv_rs_hwmon_set_limits(
+                                            gpu_id: u32,
+                                            power_cap_mw: u32,
+                                            temp_max_c: u32,
+                                            temp_crit_c: u32,
+                                        );
+                                    }
+                                    nv_rs_rmapi_set_power_cap_mw(target_gpu, f.power_limit_mw);
+                                    nv_rs_hwmon_set_limits(target_gpu, f.power_limit_mw, 0, 0);
+                                }
                             }
                         }
                     }

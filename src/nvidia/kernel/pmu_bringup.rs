@@ -2045,14 +2045,15 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
     {
         let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0);
         let pmu_stopped = cpuctl == 0 || (cpuctl & 0x10) != 0;
+        let cap_gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        crate::rmapi_node::clear_gpu_vbios_power_limits(cap_gpu_id);
         if unsafe { nv_rs_v100_pmu_power() } || pmu_stopped {
             let captured = pmu_vbios_capture(&mut io);
             // Stage 1: VBIOS capture failed (error code, see `pmu_vbios_capture`); 2 = not a
             // GV100, which is expected and not logged.
             if let Err(e) = captured.as_ref() {
                 if *e != 2 {
-                    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-                    unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
+                    unsafe { nv_rs_pmu_power_log(cap_gpu_id, 1, *e, 0, 0) };
                 }
             }
             if let Ok(ref cap) = captured {
@@ -2065,9 +2066,8 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
                     if let Some((min_mw, default_mw, max_mw)) =
                         gv100_pmu_tables::pwr_policy_tgp_limits(&vb)
                     {
-                        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
                         crate::rmapi_node::set_gpu_vbios_power_limits(
-                            gpu_id,
+                            cap_gpu_id,
                             min_mw,
                             default_mw,
                             max_mw,
@@ -3367,6 +3367,8 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // proportional open-loop GPC cap when no sensor is present.
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
+                                    let reported_pl_mw =
+                                        crate::rmapi_node::gpu_reported_power_cap_mw(this_gpu_id);
                                     unsafe {
                                         nv_rs_rmapi_update_power_telemetry(
                                             this_gpu_id,
@@ -3376,7 +3378,7 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             ),
                                             idle_gov.transitions(),
                                             idle_gov.total_idle_secs(),
-                                            target_pl_mw,
+                                            reported_pl_mw,
                                         );
                                     }
                                     if target_pl_mw != 0 && idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
