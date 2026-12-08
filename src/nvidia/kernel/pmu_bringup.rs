@@ -2045,34 +2045,14 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
     {
         let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0);
         let pmu_stopped = cpuctl == 0 || (cpuctl & 0x10) != 0;
-        let cap_gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-        crate::rmapi_node::clear_gpu_vbios_power_limits(cap_gpu_id);
         if unsafe { nv_rs_v100_pmu_power() } || pmu_stopped {
             let captured = pmu_vbios_capture(&mut io);
             // Stage 1: VBIOS capture failed (error code, see `pmu_vbios_capture`); 2 = not a
             // GV100, which is expected and not logged.
             if let Err(e) = captured.as_ref() {
                 if *e != 2 {
-                    unsafe { nv_rs_pmu_power_log(cap_gpu_id, 1, *e, 0, 0) };
-                }
-            }
-            if let Ok(ref cap) = captured {
-                if let Some(vb) = gv100_pmu_tables::Vbios::new(
-                    cap.bytes(),
-                    cap.bit,
-                    cap.base,
-                    cap.expansion,
-                ) {
-                    if let Some((min_mw, default_mw, max_mw)) =
-                        gv100_pmu_tables::pwr_policy_tgp_limits(&vb)
-                    {
-                        crate::rmapi_node::set_gpu_vbios_power_limits(
-                            cap_gpu_id,
-                            min_mw,
-                            default_mw,
-                            max_mw,
-                        );
-                    }
+                    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                    unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
                 }
             }
             *field!(io, pmu_vbios) = captured.ok();
@@ -2803,10 +2783,41 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 // baseboard INA3221 shunt is present (e.g. V100-SXM2 on PCIe
                                 // carrier or V100-PCIe-32GB).
                                 #[cfg(not(nv_rs_edu_guest))]
-                                if unsafe { nv_rs_v100_pmu_power() } || ina3221_loc.is_none() {
-                                    runtime_pmu_power_bringup(&mut io);
-                                } else {
-                                    drop(field!(io, pmu_vbios).take());
+                                {
+                                    // Publish VBIOS PWR_POLICY TGP limits only after PMU boot
+                                    // succeeds (and before `pmu_vbios` is consumed/dropped).
+                                    let pwr_gpu_id =
+                                        unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                                    let vbios_limits =
+                                        field!(io, pmu_vbios).as_ref().and_then(|cap| {
+                                            let vb = gv100_pmu_tables::Vbios::new(
+                                                cap.bytes(),
+                                                cap.bit,
+                                                cap.base,
+                                                cap.expansion,
+                                            )?;
+                                            gv100_pmu_tables::pwr_policy_tgp_limits(&vb)
+                                        });
+                                    if let Some((min_mw, default_mw, max_mw)) = vbios_limits {
+                                        crate::rmapi_node::set_gpu_vbios_power_limits(
+                                            pwr_gpu_id,
+                                            min_mw,
+                                            default_mw,
+                                            max_mw,
+                                        );
+                                    } else {
+                                        let xve_id = io.registers.read32(0x0008_8000).unwrap_or(0);
+                                        crate::rmapi_node::clear_gpu_vbios_power_limits(
+                                            pwr_gpu_id,
+                                            [0x140, 0, 0],
+                                            xve_id,
+                                        );
+                                    }
+                                    if unsafe { nv_rs_v100_pmu_power() } || ina3221_loc.is_none() {
+                                        runtime_pmu_power_bringup(&mut io);
+                                    } else {
+                                        drop(field!(io, pmu_vbios).take());
+                                    }
                                 }
                                 // The cap is driver policy; when it lowers the operator's
                                 // request and the capped clock is in effect, say so next to
