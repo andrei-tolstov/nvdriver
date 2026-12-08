@@ -2960,15 +2960,17 @@ pub(crate) fn clear_gpu_vbios_power_limits(gpu_id: u32) {
     }
 }
 
-/// Resets an existing `PowerLimitSlot` on GPU removal without allocating a slot for a GPU
-/// that never had one.
+/// Resets and releases an existing `PowerLimitSlot` on GPU removal without allocating a
+/// slot for a GPU that never had one.
 #[inline]
 fn reset_gpu_power_limit_slot(gpu_id: u32) {
     if let Some(slot) = power_limit_slot(gpu_id, false) {
         slot.vbios_max_mw.store(0, Ordering::Release);
         slot.vbios_min_mw.store(0, Ordering::Relaxed);
         slot.vbios_default_mw.store(0, Ordering::Relaxed);
-        slot.limit_mw.store(0, Ordering::Release);
+        slot.limit_mw.store(0, Ordering::Relaxed);
+        slot.activity_epoch.store(0, Ordering::Relaxed);
+        slot.gpu_id.store(0, Ordering::Release);
     }
 }
 
@@ -2987,12 +2989,18 @@ pub(crate) fn gpu_reported_power_cap_mw(gpu_id: u32) -> u32 {
 }
 
 /// Effective default power cap in mW for `PowerCapGovernor`: VBIOS `PWR_POLICY` rated
-/// limit when available, otherwise the legacy 300 W GV100 SXM2 default.
+/// limit when available, otherwise the board-derived fallback (`pwr_limits_for_board`).
 #[inline]
-pub(crate) fn gpu_default_power_limit_mw(gpu_id: u32) -> u32 {
+pub(crate) fn gpu_default_power_limit_mw(
+    gpu_id: u32,
+    arch: [u32; 3],
+    pci_device_id: u32,
+) -> u32 {
     gpu_vbios_power_limits(gpu_id)
         .map(|l| l.default_mw)
-        .unwrap_or(nv_rs_core::rmapi::nvml_ctrl::PMGR_PWR_LIMIT_DEFAULT_MW)
+        .unwrap_or_else(|| {
+            nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_board(arch, pci_device_id).default_mw
+        })
 }
 
 #[inline]
@@ -4311,10 +4319,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             | 0x2080_e61d
                             | 0x2080_e61e
                     ) {
-                        if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
-                            let has_user_override = gpu_power_limit_mw(target_gpu) != 0;
-                            if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
+                        let has_user_override = gpu_power_limit_mw(target_gpu) != 0;
+                        if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
+                            if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
                                 f.set_vbios_pwr_limits(limits, has_user_override);
+                            } else {
+                                f.clear_vbios_pwr_limits(has_user_override);
                             }
                         }
                     }

@@ -3142,6 +3142,20 @@ impl GpuFacts {
             self.power_limit_mw = self.power_limit_mw.clamp(limits.min_mw, limits.max_mw);
         }
     }
+    /// Clears any cached VBIOS `PWR_POLICY` limits so the board falls back to
+    /// `nvml_ctrl::pwr_limits_for_board`. Preserves an explicit operator override within
+    /// the fallback envelope.
+    pub fn clear_vbios_pwr_limits(&mut self, has_user_override: bool) {
+        let Some(prev) = self.vbios_pwr_limits.take() else {
+            return;
+        };
+        let fallback = self.pwr_limits();
+        if !has_user_override && self.power_limit_mw == prev.default_mw {
+            self.power_limit_mw = fallback.default_mw;
+        } else {
+            self.power_limit_mw = self.power_limit_mw.clamp(fallback.min_mw, fallback.max_mw);
+        }
+    }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()

@@ -2997,8 +2997,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
                                 let mut last_activity_epoch =
                                     crate::rmapi_node::gpu_activity_epoch(init_gpu_id);
-                                let default_pl_mw =
-                                    crate::rmapi_node::gpu_default_power_limit_mw(init_gpu_id);
+                                let xve_id = io.registers.read32(0x0008_8000).unwrap_or(0);
+                                let default_pl_mw = crate::rmapi_node::gpu_default_power_limit_mw(
+                                    init_gpu_id,
+                                    [0x140, 0, 0],
+                                    xve_id,
+                                );
                                 let mut power_cap_gov =
                                     nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(
                                         default_pl_mw,
