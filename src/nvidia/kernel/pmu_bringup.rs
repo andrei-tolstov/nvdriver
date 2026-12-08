@@ -3383,7 +3383,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
                                     let reported_pl_mw =
-                                        crate::rmapi_node::gpu_reported_power_cap_mw(this_gpu_id);
+                                        crate::rmapi_node::gpu_reported_power_cap_mw(
+                                            this_gpu_id,
+                                            [0x140, 0, 0],
+                                            xve_id,
+                                        );
                                     unsafe {
                                         nv_rs_rmapi_update_power_telemetry(
                                             this_gpu_id,

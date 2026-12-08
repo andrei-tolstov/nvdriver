@@ -2955,36 +2955,45 @@ fn gpu_vbios_power_limits(gpu_id: u32) -> Option<nv_rs_core::rmapi::nvml_ctrl::P
 }
 
 /// Clears cached VBIOS `PWR_POLICY` limits for `gpu_id` without allocating a new slot,
-/// and reconciles any active user override into the board fallback envelope so RMAPI,
-/// `PowerCapGovernor`, and hwmon stay in sync.
+/// and reconciles the published cap with the board fallback envelope (publishing
+/// `fallback.default_mw` when no user override is set, or clamping an active override)
+/// so RMAPI, `PowerCapGovernor`, and hwmon stay in sync.
 #[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
 #[inline]
 pub(crate) fn clear_gpu_vbios_power_limits(gpu_id: u32, arch: [u32; 3], pci_device_id: u32) {
-    if let Some(slot) = power_limit_slot(gpu_id, false) {
-        slot.vbios_max_mw.store(0, Ordering::Release);
+    let fallback = nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_board(arch, pci_device_id);
+    let publish_mw = if let Some(slot) = power_limit_slot(gpu_id, false) {
+        let had_vbios = slot.vbios_max_mw.swap(0, Ordering::AcqRel) != 0;
         slot.vbios_min_mw.store(0, Ordering::Relaxed);
         slot.vbios_default_mw.store(0, Ordering::Relaxed);
         let cur_user = slot.limit_mw.load(Ordering::Acquire);
-        if cur_user != 0 {
-            let fallback =
-                nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_board(arch, pci_device_id);
+        if cur_user == 0 {
+            had_vbios.then_some(fallback.default_mw)
+        } else {
             let clamped = cur_user.clamp(fallback.min_mw, fallback.max_mw);
             if clamped != cur_user {
                 slot.limit_mw.store(clamped, Ordering::Release);
-                unsafe extern "C" {
-                    fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
-                    fn nv_rs_hwmon_set_limits(
-                        gpu_id: u32,
-                        power_cap_mw: u32,
-                        temp_max_c: u32,
-                        temp_crit_c: u32,
-                    );
-                }
-                unsafe {
-                    nv_rs_rmapi_set_power_cap_mw(gpu_id, clamped);
-                    nv_rs_hwmon_set_limits(gpu_id, clamped, 0, 0);
-                }
+                Some(clamped)
+            } else {
+                None
             }
+        }
+    } else {
+        None
+    };
+    if let Some(cap_mw) = publish_mw {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+            fn nv_rs_hwmon_set_limits(
+                gpu_id: u32,
+                power_cap_mw: u32,
+                temp_max_c: u32,
+                temp_crit_c: u32,
+            );
+        }
+        unsafe {
+            nv_rs_rmapi_set_power_cap_mw(gpu_id, cap_mw);
+            nv_rs_hwmon_set_limits(gpu_id, cap_mw, 0, 0);
         }
     }
 }
@@ -3004,16 +3013,19 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
 }
 
 /// Effective power cap in mW to publish in telemetry updates: nonzero user `-pl` override
-/// when set, otherwise the captured VBIOS `PWR_POLICY` default (or `0` when absent).
+/// when set, otherwise the captured VBIOS `PWR_POLICY` default or board fallback default.
+/// Preserves `limit_mw == 0` as the no-override sentinel.
 #[inline]
-pub(crate) fn gpu_reported_power_cap_mw(gpu_id: u32) -> u32 {
+pub(crate) fn gpu_reported_power_cap_mw(
+    gpu_id: u32,
+    arch: [u32; 3],
+    pci_device_id: u32,
+) -> u32 {
     let user_lim = gpu_power_limit_mw(gpu_id);
     if user_lim != 0 {
         user_lim
     } else {
-        gpu_vbios_power_limits(gpu_id)
-            .map(|l| l.default_mw)
-            .unwrap_or(0)
+        gpu_default_power_limit_mw(gpu_id, arch, pci_device_id)
     }
 }
 
