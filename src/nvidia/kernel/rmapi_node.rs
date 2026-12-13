@@ -3989,6 +3989,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             ptr::write(diag_out.add(1), fecs_ctx);
             ptr::write(diag_out.add(2), eng_st);
         }
+        unsafe { record_rc_outcome(res, xid_code, ch_out, tsg_out) }
+    }
+}
+
+/// Records channel/TSG outputs and updates the RC watchdog after a channel RC recovery pass.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`. `ch_out` and `tsg_out` are optional writable pointers.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn record_rc_outcome(
+    res: Option<(u32, u32, u32, u32)>,
+    xid_code: u32,
+    ch_out: *mut u32,
+    tsg_out: *mut u32,
+) -> u32 {
+    unsafe {
         if let Some((chid, tsg_id, _rl, notified)) = res {
             static mut RC_WD: nv_rs_core::gpu::rc_watchdog::RcWatchdog =
                 nv_rs_core::gpu::rc_watchdog::RcWatchdog::new();
@@ -4003,6 +4019,81 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
         } else {
             0
         }
+    }
+}
+
+/// Asynchronous Xid 13 RC recovery for fatal GV100 PGRAPH exceptions and PGRAPH IRQ storms.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`. `inst_ptr_io`, `ch_out`, `tsg_out`, `diag_out`, and
+/// `rearmed_out` are optional writable pointers.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_pgraph(
+    gpu_id: u32,
+    inst_ptr_io: *mut u64,
+    stuck_mask: u32,
+    ch_out: *mut u32,
+    tsg_out: *mut u32,
+    diag_out: *mut u32,
+    rearmed_out: *mut u8,
+) -> u32 {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (
+            gpu_id,
+            inst_ptr_io,
+            stuck_mask,
+            ch_out,
+            tsg_out,
+            diag_out,
+            rearmed_out,
+        );
+        0
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return 0;
+        }
+        let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) else {
+            return 0;
+        };
+        let node = &mut *ptr;
+        let mut os = KernelOs;
+        let mut inst_ptr = if !inst_ptr_io.is_null() {
+            ptr::read(inst_ptr_io)
+        } else {
+            0
+        };
+        if inst_ptr == 0 {
+            inst_ptr = eng.read_fecs_current_ctx_inst_ptr();
+            if !inst_ptr_io.is_null() {
+                ptr::write(inst_ptr_io, inst_ptr);
+            }
+        }
+        eng.rc_clear_pgraph_exceptions();
+        let res = if inst_ptr != 0 {
+            node.classes.channels.rc_recover_by_instance(
+                eng, &mut os, gpu_id, inst_ptr, 13, // Xid 13: Graphics Engine Exception
+                1,  // NV2080_ENGINE_TYPE_GRAPHICS
+            )
+        } else {
+            None
+        };
+        let rl = res.map_or(0, |(_, _, r, _)| r);
+        let was_stuck = (stuck_mask & nv_rs_core::gpu::gv100_irq_service::PMC_BIT_PGRAPH) != 0;
+        let (gr_st, fecs_ctx, eng_st, rearmed) = eng.rc_clear_pgraph_faults(rl, was_stuck);
+        if !diag_out.is_null() {
+            ptr::write(diag_out, gr_st);
+            ptr::write(diag_out.add(1), fecs_ctx);
+            ptr::write(diag_out.add(2), eng_st);
+        }
+        if !rearmed_out.is_null() {
+            ptr::write(rearmed_out, u8::from(rearmed));
+        }
+        record_rc_outcome(res, 13, ch_out, tsg_out)
     }
 }
 

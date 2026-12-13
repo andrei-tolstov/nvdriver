@@ -158,6 +158,12 @@ pub struct PgraphExceptionSummary {
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
     /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)`.
     pub gpc_detail: u32,
+    /// Raw `NV_PGRAPH_PRI_GPCx_TPCy_TPCCS_TPC_EXCEPTION` (`base + 0x508`) of the first
+    /// faulting TPC when `PGRAPH_EX_GPC` was set.
+    pub tpc_exception: u32,
+    /// Bitwise OR of `SM0_HWW_WARP_ESR` (`base + 0x730`) and `SM1_HWW_WARP_ESR`
+    /// (`base + 0x7b0`) of the first faulting TPC when `PGRAPH_EX_GPC` was set.
+    pub warp_esr: u32,
 }
 
 fn rmw_hww_reset_bit30(io: &mut impl RegisterIo, reg: u32) -> Result<(), NvStatus> {
@@ -193,10 +199,14 @@ pub fn clear_pgraph_exceptions(
         return Ok(PgraphExceptionSummary {
             exception: u32::MAX,
             gpc_detail: 0,
+            tpc_exception: 0,
+            warp_esr: 0,
         });
     }
     let eff = if force_all { u32::MAX } else { ex };
     let mut gpc_detail = 0u32;
+    let mut tpc_exception = 0u32;
+    let mut warp_esr = 0u32;
 
     if !force_all && ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = io.read32(PGRAPH_EXCEPTION1)?;
@@ -209,6 +219,11 @@ pub fn clear_pgraph_exceptions(
                     if tpc_ex != 0 && tpc_ex != u32::MAX {
                         let lrf_st = io.read32(base + 0x358)?;
                         let g_esr = io.read32(base + 0x614)?;
+                        let sm0_warp = io.read32(base + 0x730)?;
+                        let sm1_warp = io.read32(base + 0x7b0)?;
+                        tpc_exception = tpc_ex;
+                        warp_esr = (if sm0_warp == u32::MAX { 0 } else { sm0_warp })
+                            | (if sm1_warp == u32::MAX { 0 } else { sm1_warp });
                         gpc_detail = ((gpc & 0xf) << 28)
                             | ((tpc & 0xf) << 24)
                             | ((g_esr & 0xff) << 16)
@@ -282,6 +297,8 @@ pub fn clear_pgraph_exceptions(
     Ok(PgraphExceptionSummary {
         exception: if ex == u32::MAX { 0 } else { ex },
         gpc_detail,
+        tpc_exception,
+        warp_esr,
     })
 }
 
@@ -293,8 +310,32 @@ pub struct ServiceOutcome {
     pub sw_methods_serviced: u32,
     pub pgraph_exception: u32,
     pub pgraph_exception_detail: u32,
+    pub tpc_exception: u32,
+    pub warp_esr: u32,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
+}
+
+impl ServiceOutcome {
+    /// Returns `true` when this PGRAPH service pass requires asynchronous Xid 13 RC
+    /// recovery (channel error notification, TSG preemption, GR reset, and IRQ re-arm).
+    ///
+    /// Benign single-bit ECC interrupts that clear cleanly (`stuck_mask & PMC_BIT_PGRAPH == 0`,
+    /// `warp_esr == 0`, and no stalled non-GPC unit exception) return `false` so healthy CUDA
+    /// workloads continue uninterrupted.
+    #[inline]
+    pub const fn needs_pgraph_rc_recovery(&self, pgraph_status: u32) -> bool {
+        if (self.stuck_mask & PMC_BIT_PGRAPH) != 0 {
+            return true;
+        }
+        if self.warp_esr != 0 {
+            return true;
+        }
+        self.pgraph_exception != 0
+            && (self.pgraph_exception & !PGRAPH_EX_GPC) != 0
+            && pgraph_status != 0
+            && pgraph_status != u32::MAX
+    }
 }
 
 /// Stateful storm-guarded GV100 stall interrupt servicer.
@@ -439,6 +480,10 @@ impl StormGuardedServicer {
                     if outcome.pgraph_exception_detail == 0 {
                         outcome.pgraph_exception_detail = summary.gpc_detail;
                     }
+                    if outcome.tpc_exception == 0 {
+                        outcome.tpc_exception = summary.tpc_exception;
+                    }
+                    outcome.warp_esr |= summary.warp_esr;
                 }
                 let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
                 if other != 0 {
@@ -911,6 +956,55 @@ mod tests {
         assert_eq!(outcome.pgraph_serviced, PGRAPH_INTR_EXCEPTION);
         assert_eq!(outcome.pgraph_exception, PGRAPH_EX_GPC);
         assert_eq!(outcome.pgraph_exception_detail, 0x2156_1234);
+        assert_eq!(outcome.tpc_exception, 0x2);
+        assert_eq!(outcome.warp_esr, 0);
+        assert!(!outcome.needs_pgraph_rc_recovery(0));
         assert_eq!(outcome.rearmed_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn tpc_warp_esr_and_stuck_pgraph_trigger_rc_recovery() {
+        let mut gpu = FakeGpu::new();
+        let gpc5_tpc2 = 0x0050_4000 + 5 * 0x8000 + 2 * 0x800;
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1 << 5);
+        gpu.set(gpc5_tpc2 + 0x508, 0x0000_0002);
+        gpu.set(gpc5_tpc2 + 0x730, 0x0000_0007); // SM0_HWW_WARP_ESR = ILLEGAL_INSTR
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.pgraph_exception, PGRAPH_EX_GPC);
+        assert_eq!(out.pgraph_exception_detail, 0x5200_0000);
+        assert_eq!(out.tpc_exception, 0x2);
+        assert_eq!(out.warp_esr, 0x7);
+        assert!(out.needs_pgraph_rc_recovery(0));
+
+        // Stuck PMC_BIT_PGRAPH also triggers RC recovery even when warp_esr == 0.
+        let stuck_only = ServiceOutcome {
+            pgraph_exception: PGRAPH_EX_GPC,
+            pgraph_exception_detail: 0x5200_0000,
+            stuck_mask: PMC_BIT_PGRAPH,
+            ..ServiceOutcome::default()
+        };
+        assert!(stuck_only.needs_pgraph_rc_recovery(0));
+
+        // Clean benign ECC SBE (not stuck, warp_esr == 0) must NOT trigger RC recovery.
+        let benign_ecc = ServiceOutcome {
+            pgraph_exception: PGRAPH_EX_GPC,
+            pgraph_exception_detail: 0x2100_0001,
+            tpc_exception: 0x2,
+            ..ServiceOutcome::default()
+        };
+        assert!(!benign_ecc.needs_pgraph_rc_recovery(0x1));
+
+        // Non-GPC unit HWW with stalled PGRAPH_STATUS triggers RC recovery.
+        let fe_stalled = ServiceOutcome {
+            pgraph_exception: PGRAPH_EX_FE,
+            ..ServiceOutcome::default()
+        };
+        assert!(fe_stalled.needs_pgraph_rc_recovery(0x1));
+        assert!(!fe_stalled.needs_pgraph_rc_recovery(0));
+        assert!(!fe_stalled.needs_pgraph_rc_recovery(u32::MAX));
     }
 }

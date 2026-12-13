@@ -78,6 +78,15 @@ unsafe extern "C" {
     fn nv_rs_uvm_free_fault_ring(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
+    fn nv_rs_rmapi_schedule_pgraph_rc(
+        gpu_id: u32,
+        inst_ptr: u64,
+        pgraph_ex: u32,
+        pgraph_detail: u32,
+        tpc_ex: u32,
+        warp_esr: u32,
+        stuck_mask: u32,
+    );
     fn nv_rs_runtime_request_gr_reset(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_in_flight(pci: *mut c_void) -> bool;
     fn nv_rs_runtime_request_hshub_update(
@@ -868,6 +877,10 @@ pub struct LiveEngine {
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
+    /// Consecutive PGRAPH IRQ-storm RC recoveries without an intervening clean PGRAPH
+    /// interrupt; once this exceeds `MAX_CONSECUTIVE_PGRAPH_RC_STORMS`, `PMC_BIT_PGRAPH`
+    /// stays quarantined so broken hardware cannot spin in an infinite GR-reset loop.
+    pub pgraph_rc_consecutive_storms: u8,
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
     pub bound_irq_gen: u64,
@@ -1105,6 +1118,7 @@ impl LiveEngine {
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PGRAPH),
             irq_armed: false,
+            pgraph_rc_consecutive_storms: 0,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
@@ -1516,6 +1530,36 @@ impl LiveEngine {
                 if self.irq_servicer.active_mask == 0 {
                     self.irq_armed = false;
                 }
+            }
+            let pgraph_status = if outcome.pgraph_exception != 0
+                && (outcome.pgraph_exception & !0x0100_0000) != 0
+            {
+                self.rd32(0x40_0700)
+            } else {
+                0
+            };
+            if outcome.needs_pgraph_rc_recovery(pgraph_status) {
+                let inst_ptr = self.read_fecs_current_ctx_inst_ptr();
+                if (outcome.stuck_mask & PMC_BIT_PGRAPH) == 0 {
+                    self.irq_servicer.active_mask &= !PMC_BIT_PGRAPH;
+                    let _ = StormGuardedServicer::mask_stall(self, PMC_BIT_PGRAPH);
+                    if self.irq_servicer.active_mask == 0 {
+                        self.irq_armed = false;
+                    }
+                }
+                unsafe {
+                    nv_rs_rmapi_schedule_pgraph_rc(
+                        self.gpu_id,
+                        inst_ptr,
+                        outcome.pgraph_exception,
+                        outcome.pgraph_exception_detail,
+                        outcome.tpc_exception,
+                        outcome.warp_esr,
+                        outcome.stuck_mask,
+                    );
+                }
+            } else if outcome.pgraph_serviced != 0 && outcome.stuck_mask == 0 {
+                self.pgraph_rc_consecutive_storms = 0;
             }
             return;
         }
@@ -8319,11 +8363,49 @@ impl LiveEngine {
         self.flush_bus_checked().is_ok() && ok && intr_cleared
     }
 
+    /// Reads `NV_PGRAPH_PRI_FECS_CURRENT_CTX` (`0x409b00`) and returns the resident
+    /// channel instance-block physical address (`(ctx & 0x0fff_ffff) << 12`) when bit 31
+    /// (`VALID`) is set, or `0` otherwise.
+    #[inline]
+    pub fn read_fecs_current_ctx_inst_ptr(&self) -> u64 {
+        if !self.active || self.pci.is_null() {
+            return 0;
+        }
+        let fecs_ctx = self.rd32(0x40_9b00);
+        if fecs_ctx != u32::MAX && (fecs_ctx & 0x8000_0000) != 0 {
+            u64::from(fecs_ctx & 0x0fff_ffff) << 12
+        } else {
+            0
+        }
+    }
+
     /// Clears post-fault HUB/PFIFO/PGRAPH exception interrupts, resets stuck PGRAPH ctxsw
-    /// state, preempts `runlist`, and drains PGRAPH back to idle.
+    /// state, preempts `runlist`, drains PGRAPH back to idle, and re-arms PGRAPH IRQ.
     /// Returns `(gr_status_0x400700, fecs_ctx_0x409b00, eng_status_0x2640)`.
     #[inline(never)]
     pub fn rc_clear_engine_faults(&mut self, runlist: u32) -> (u32, u32, u32) {
+        self.rc_clear_engine_faults_inner(runlist, true)
+    }
+
+    /// PGRAPH exception (`Xid 13`) recovery counterpart to `rc_clear_engine_faults`:
+    /// bounds consecutive PGRAPH IRQ-storm re-arms to at most 3 attempts without an
+    /// intervening clean PGRAPH interrupt so broken hardware cannot spin in an infinite
+    /// GR-reset loop. Returns `(gr_status, fecs_ctx, eng_status, irq_rearmed)`.
+    #[inline(never)]
+    pub fn rc_clear_pgraph_faults(&mut self, runlist: u32, was_stuck: bool) -> (u32, u32, u32, bool) {
+        const MAX_CONSECUTIVE_PGRAPH_RC_STORMS: u8 = 3;
+        let allow_rearm = if was_stuck {
+            self.pgraph_rc_consecutive_storms = self.pgraph_rc_consecutive_storms.saturating_add(1);
+            self.pgraph_rc_consecutive_storms <= MAX_CONSECUTIVE_PGRAPH_RC_STORMS
+        } else {
+            true
+        };
+        let (gr_st, fecs_ctx, eng_st) = self.rc_clear_engine_faults_inner(runlist, allow_rearm);
+        (gr_st, fecs_ctx, eng_st, allow_rearm && self.irq_armed)
+    }
+
+    #[inline(never)]
+    fn rc_clear_engine_faults_inner(&mut self, runlist: u32, rearm_irq: bool) -> (u32, u32, u32) {
         if !self.active || self.pci.is_null() {
             return (0, 0, 0);
         }
@@ -8449,7 +8531,9 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        self.arm_pgraph_irq();
+        if rearm_irq {
+            self.arm_pgraph_irq();
+        }
 
         // 6. Preempt the runlist (`0x2638`) and re-enable scheduling (`0x2630`).
         self.wr32(RUNLIST_PREEMPT_REG, rl_bit);
@@ -12714,6 +12798,18 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_stop() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_schedule_pgraph_rc(
+        _gpu_id: u32,
+        _inst_ptr: u64,
+        _pgraph_ex: u32,
+        _pgraph_detail: u32,
+        _tpc_ex: u32,
+        _warp_esr: u32,
+        _stuck_mask: u32,
+    ) {
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {

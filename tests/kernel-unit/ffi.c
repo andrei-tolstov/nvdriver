@@ -248,6 +248,18 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}
+void nv_rs_rmapi_schedule_pgraph_rc(u32 gpu_id, u64 inst_ptr, u32 pgraph_ex,
+                                    u32 pgraph_detail, u32 tpc_ex, u32 warp_esr,
+                                    u32 stuck_mask)
+{
+    (void)gpu_id;
+    (void)inst_ptr;
+    (void)pgraph_ex;
+    (void)pgraph_detail;
+    (void)tpc_ex;
+    (void)warp_esr;
+    (void)stuck_mask;
+}
 
 #define UNEXPECTED_KERNEL_CALL(result, name, ...) \
     result name(__VA_ARGS__) \
