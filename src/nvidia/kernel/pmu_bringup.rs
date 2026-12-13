@@ -3121,6 +3121,7 @@ fn run_runtime_engines(
                                     live_mclk_khz: u32,
                                     seen_instability_epoch: u32,
                                     last_activity_epoch: u32,
+                                    last_clock_lock_epoch: u32,
                                     prev_ecc_sbe: u64,
                                     prev_ecc_dbe: u64,
                                     last_hw_util: Option<(u32, u32)>,
@@ -3145,6 +3146,10 @@ fn run_runtime_engines(
                                     last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(
                                         init_gpu_id,
                                     ),
+                                    last_clock_lock_epoch: crate::rmapi_node::gpu_locked_gpc_clocks(
+                                        init_gpu_id,
+                                    )
+                                    .1,
                                     prev_ecc_sbe: init_ecc_sbe,
                                     prev_ecc_dbe: init_ecc_dbe,
                                     last_hw_util: None,
@@ -3153,9 +3158,20 @@ fn run_runtime_engines(
                                         .retained_gv100_idle_pcie_gen(),
                                 };
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
-                                    let is_1hz_tick = tick_aux.slow_tick_div == 0;
-                                    tick_aux.slow_tick_div = (tick_aux.slow_tick_div + 1) % 5;
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
+                                    let (gpc_lock, cur_lock_epoch) =
+                                        crate::rmapi_node::gpu_locked_gpc_clocks(this_gpu_id);
+                                    let lock_changed =
+                                        cur_lock_epoch != tick_aux.last_clock_lock_epoch;
+                                    if lock_changed {
+                                        tick_aux.last_clock_lock_epoch = cur_lock_epoch;
+                                    }
+                                    let is_1hz_tick = tick_aux.slow_tick_div == 0 || lock_changed;
+                                    tick_aux.slow_tick_div = if is_1hz_tick {
+                                        1
+                                    } else {
+                                        (tick_aux.slow_tick_div + 1) % 5
+                                    };
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
                                     let reported_pl_mw =
@@ -3179,8 +3195,9 @@ fn run_runtime_engines(
                                         == pmu_pmgr::IdlePstateMode::Active
                                     {
                                         let (vbios_vmin, vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
-                                        let raw_new_req_gpc =
-                                            effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf);
+                                        let raw_new_req_gpc = gpc_lock.clamp_active_ndiv(
+                                            effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
+                                        );
                                         let new_req_gpc = if override_uv == 0
                                             && volt_raised
                                             && pmu_volt_loaded
@@ -3499,19 +3516,37 @@ fn run_runtime_engines(
                                     // boot-rail) after `idle_pstate_delay_s` of 0% utilization
                                     // and wake immediately on hardware utilization or RM activity.
                                     let util_pct = hw_util.map(|(g, _)| g).unwrap_or(100);
-                                    let idle_ndiv = pmu_pmgr::idle_gpc_ndiv_for_khz_with_vf(
+                                    let vf_active = volt_raised && pmu_volt_loaded;
+                                    let base_idle_ndiv = pmu_pmgr::idle_gpc_ndiv_for_khz_with_vf(
                                         unsafe { nv_rs_idle_pstate_gpc_khz() },
-                                        volt_raised && pmu_volt_loaded,
+                                        vf_active,
                                     );
-                                    let active_ndiv = applied_gpc_ndiv.max(
-                                        nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV,
+                                    let idle_ndiv =
+                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
+                                    let active_ndiv_raw = gpc_lock.clamp_active_ndiv(
+                                        applied_gpc_ndiv.max(
+                                            nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV,
+                                        ),
                                     );
+                                    let active_ndiv = if vf_active {
+                                        active_ndiv_raw.min(tick_aux.wake_fallback_cap)
+                                    } else {
+                                        nv_rs_core::gpu::gv100_p0_boost::clamp_p0_gpc_ndiv_for_volt_cap(
+                                            active_ndiv_raw,
+                                            false,
+                                            boot_volt_cap,
+                                        )
+                                        .0
+                                        .min(tick_aux.wake_fallback_cap)
+                                    };
+                                    let idle_enabled = unsafe { nv_rs_idle_pstate() }
+                                        && !gpc_lock.prevent_low_power_idle();
                                     if p0_restore.is_some() {
                                         let mut idle_applied: Option<(pmu_pmgr::IdlePstateMode, u16, u32)> = None;
                                         let mut idle_failed = false;
                                         let mut idle_state_copy = p0_restore;
                                         let _ = idle_gov.tick_tracking_live_ndiv(
-                                            unsafe { nv_rs_idle_pstate() },
+                                            idle_enabled,
                                             unsafe { nv_rs_idle_pstate_delay_s() },
                                             util_pct,
                                             activity_seen || tick_aux.wake_pending,
@@ -3878,6 +3913,11 @@ fn run_runtime_engines(
                                                 st.cur_vid_duty = duty;
                                                 if mode == pmu_pmgr::IdlePstateMode::Active {
                                                     boost_dirty = false;
+                                                    if gpc_lock.is_active() {
+                                                        applied_gpc_ndiv = cur_ndiv;
+                                                        st.max_gpc_ndiv = cur_ndiv;
+                                                        tick_aux.last_target_gpc = cur_ndiv;
+                                                    }
                                                 }
                                             } else if idle_failed {
                                                 boost_dirty = true;
@@ -3961,7 +4001,22 @@ fn run_runtime_engines(
                                         }
                                     }
                                     } // end 1 Hz slow-path tick
-                                    let new_gpc = tick_aux.last_target_gpc;
+                                    let new_gpc_raw = if gpc_lock.is_active() {
+                                        gpc_lock.clamp_active_ndiv(tick_aux.last_target_gpc)
+                                    } else {
+                                        tick_aux.last_target_gpc
+                                    };
+                                    let new_gpc = if volt_raised && pmu_volt_loaded {
+                                        new_gpc_raw.min(tick_aux.wake_fallback_cap)
+                                    } else {
+                                        nv_rs_core::gpu::gv100_p0_boost::clamp_p0_gpc_ndiv_for_volt_cap(
+                                            new_gpc_raw,
+                                            false,
+                                            boot_volt_cap,
+                                        )
+                                        .0
+                                        .min(tick_aux.wake_fallback_cap)
+                                    };
                                     let hw_util = tick_aux.last_hw_util;
                                     let hw_power_mw = ina3221_loc
                                         .and_then(|(port, addr)| {

@@ -3605,6 +3605,8 @@ struct PowerLimitSlot {
     vbios_min_mw: AtomicU32,
     vbios_default_mw: AtomicU32,
     vbios_max_mw: AtomicU32,
+    locked_gpc_packed: AtomicU32,
+    locked_gpc_epoch: AtomicU32,
 }
 
 impl PowerLimitSlot {
@@ -3616,6 +3618,8 @@ impl PowerLimitSlot {
             vbios_min_mw: AtomicU32::new(0),
             vbios_default_mw: AtomicU32::new(0),
             vbios_max_mw: AtomicU32::new(0),
+            locked_gpc_packed: AtomicU32::new(0),
+            locked_gpc_epoch: AtomicU32::new(0),
         }
     }
 }
@@ -3761,6 +3765,8 @@ fn reset_gpu_power_limit_slot(gpu_id: u32) {
         take_vbios_power_limits(slot);
         slot.limit_mw.store(0, Ordering::Relaxed);
         slot.activity_epoch.store(0, Ordering::Relaxed);
+        slot.locked_gpc_packed.store(0, Ordering::Relaxed);
+        slot.locked_gpc_epoch.store(0, Ordering::Relaxed);
         slot.gpu_id.store(0, Ordering::Release);
     }
 }
@@ -3801,6 +3807,33 @@ pub(crate) fn gpu_activity_epoch(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.activity_epoch.load(Ordering::Acquire))
         .unwrap_or(0)
+}
+
+#[inline]
+pub(crate) fn set_gpu_locked_gpc_clocks(
+    gpu_id: u32,
+    lock: nv_rs_core::gpu::gv100_p0_boost::GpcClockLock,
+) {
+    if let Some(slot) = power_limit_slot(gpu_id, true) {
+        slot.locked_gpc_packed.store(lock.pack(), Ordering::Relaxed);
+        slot.locked_gpc_epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(crate) fn gpu_locked_gpc_clocks(
+    gpu_id: u32,
+) -> (nv_rs_core::gpu::gv100_p0_boost::GpcClockLock, u32) {
+    power_limit_slot(gpu_id, false)
+        .map(|slot| {
+            let epoch = slot.locked_gpc_epoch.load(Ordering::Acquire);
+            let packed = slot.locked_gpc_packed.load(Ordering::Relaxed);
+            (
+                nv_rs_core::gpu::gv100_p0_boost::GpcClockLock::unpack(packed),
+                epoch,
+            )
+        })
+        .unwrap_or((nv_rs_core::gpu::gv100_p0_boost::GpcClockLock::UNLOCKED, 0))
 }
 
 /// `error_notifier`. Returns the number of channels notified.
@@ -5973,6 +6006,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                 // GPUs without a live telemetry poll never refresh `power1_cap`, so
                                 // publish the accepted (or reset-to-default) limit to hwmon as well.
                                 publish_power_cap_mw(gid, f.power_limit_mw);
+                            }
+                        } else if cmd == 0x2080_e0af {
+                            if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
+                                let lock = f.locked_gpc_range.to_ndiv_lock();
+                                set_gpu_locked_gpc_clocks(gid, lock);
+                                if lock.prevent_low_power_idle() {
+                                    signal_gpu_activity(gid);
+                                }
                             }
                         } else if (cmd & 0xffff_0000) == 0xa06f_0000
                             || (cmd & 0xffff_0000) == 0xc36f_0000
