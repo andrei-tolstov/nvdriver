@@ -416,23 +416,25 @@ fn stock_v100_power_topology_relationships_match_capture() {
     assert_eq!(u32_at(0x18), 0x833c);
     assert_eq!(u32_at(0x1c), 0xff);
     // Transitive dependentChMask at +0x20 of type-2 slots 0, 1, 6, 7
-    assert_eq!(u32_at(0x30 + 0 * 0x150 + 0x20), 0x38);
-    assert_eq!(u32_at(0x30 + 1 * 0x150 + 0x20), 0x34);
-    assert_eq!(u32_at(0x30 + 6 * 0x150 + 0x20), 0x30);
-    assert_eq!(u32_at(0x30 + 7 * 0x150 + 0x20), 0x3f);
+    let slot_off = |i: usize| 0x30 + i * 0x150;
+    assert_eq!(u32_at(slot_off(0) + 0x20), 0x38);
+    assert_eq!(u32_at(slot_off(1) + 0x20), 0x34);
+    assert_eq!(u32_at(slot_off(6) + 0x20), 0x30);
+    assert_eq!(u32_at(slot_off(7) + 0x20), 0x3f);
     // Sub-group at 0x2a30 (surface 0x22de0)
     let sub = 0x30 + 32 * 0x150;
+    let rel_off = |j: usize| sub + 0x10 + j * 0x40;
     assert_eq!(u32_at(sub), 0x00ff_ff01);
     assert_eq!(u16::from_le_bytes([buf[sub + 4], buf[sub + 5]]), 7);
     assert_eq!(u32_at(sub + 8), 0x6f);
-    assert_eq!(u32_at(sub + 0x10 + 0 * 0x40 + 4), 3);
-    assert_eq!(u32_at(sub + 0x10 + 0 * 0x40 + 8), 0x1000);
-    assert_eq!(u32_at(sub + 0x10 + 3 * 0x40 + 4), 2);
-    assert_eq!(u32_at(sub + 0x10 + 3 * 0x40 + 8), 0xffff_f000);
-    assert_eq!(u32_at(sub + 0x10 + 5 * 0x40 + 4), 1);
-    assert_eq!(u32_at(sub + 0x10 + 5 * 0x40 + 8), 0xffff_f000);
-    assert_eq!(u32_at(sub + 0x10 + 6 * 0x40 + 4), 0);
-    assert_eq!(u32_at(sub + 0x10 + 6 * 0x40 + 8), 0x1000);
+    assert_eq!(u32_at(rel_off(0) + 4), 3);
+    assert_eq!(u32_at(rel_off(0) + 8), 0x1000);
+    assert_eq!(u32_at(rel_off(3) + 4), 2);
+    assert_eq!(u32_at(rel_off(3) + 8), 0xffff_f000);
+    assert_eq!(u32_at(rel_off(5) + 4), 1);
+    assert_eq!(u32_at(rel_off(5) + 8), 0xffff_f000);
+    assert_eq!(u32_at(rel_off(6) + 4), 0);
+    assert_eq!(u32_at(rel_off(6) + 8), 0x1000);
 }
 
 #[test]
@@ -458,18 +460,21 @@ fn pwr_chrelationship_rejects_unknown_type_and_truncated_weight() {
 
 #[test]
 fn pwr_chrelationship_deep_transitive_dep_mask_reaches_fixed_point() {
-    // 6-level summation chain: ch5 -> ch4 -> ch3 -> ch2 -> ch1 -> ch0 (depth > 4).
+    // Descending 6-level summation chain: ch0 -> ch5 -> ch4 -> ch3 -> ch2 -> ch1 (ch1 physical).
+    // Because ch0 sits at index 0 before ch2..ch5, a single ascending pass only yields 0x30
+    // ({5, 4}) for ch0; reaching 0x3e ({5, 4, 3, 2, 1}) exercises multiple fixed-point passes.
     let mut rom = rom_with_pwr_devices(
-        &[1, 2, 2, 2, 2, 2],
-        &[(1, 0, 0), (2, 1, 1), (3, 2, 2), (4, 3, 3), (5, 4, 4)],
+        &[2, 1, 2, 2, 2, 2],
+        &[(0, 0, 0), (5, 1, 1), (4, 2, 2), (3, 3, 3), (2, 4, 4)],
     );
     rom[0x104] = 6;
     rom[0x105] = 5;
     let rel_base = 0x106 + 20 * 22;
-    for j in 0..5usize {
+    let rel_targets: [u8; 5] = [5, 4, 3, 2, 1];
+    for (j, &target_ch) in rel_targets.iter().enumerate() {
         let r = rel_base + j * 6;
         rom[r] = 1;
-        rom[r + 1] = j as u8; // rel j points to channel j
+        rom[r + 1] = target_ch;
         rom[r + 2..r + 6].copy_from_slice(&0x1000u32.to_le_bytes());
     }
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
@@ -479,8 +484,10 @@ fn pwr_chrelationship_deep_transitive_dep_mask_reaches_fixed_point() {
     let u32_at = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
     // Header +0x1c preserves low-8 mask (0x3f here, 0x83 on SXM2, 0xff on PCIe).
     assert_eq!(u32_at(0x1c), 0x3f);
-    // ch5 depends transitively on ch0..ch4 => mask 0x1f.
-    assert_eq!(u32_at(0x30 + 5 * 0x150 + 0x20), 0x1f);
+    // ch0 depends transitively on ch1..ch5 => mask 0x3e (single pass would only yield 0x30).
+    let slot_off = |i: usize| 0x30 + i * 0x150;
+    assert_eq!(u32_at(slot_off(0) + 0x20), 0x3e);
+    assert_eq!(u32_at(slot_off(5) + 0x20), 0x1e);
 }
 
 #[test]
@@ -520,4 +527,63 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     rom[p2 + 2..p2 + 6].copy_from_slice(&300_000u32.to_le_bytes());
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
+}
+
+#[test]
+fn extract_vbios_vf_profile_parses_sxm2_and_pcie_and_clamps_volt_bounds() {
+    let build_rom = |boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32| {
+        let mut rom = vec![0u8; 0x1000];
+        rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+        rom[12..18].copy_from_slice(&[0x50, 2, 0x74, 0, 0x40, 0]);
+        // Slot 0x00 (PSTATE) -> 0x100, Slot 0x38 (VPSTATE) -> 0x300, Slot 0x6c (VOLT_DEVICE) -> 0x500
+        rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[0x40 + 0x38..0x40 + 0x3c].copy_from_slice(&0x300u32.to_le_bytes());
+        rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&0x500u32.to_le_bytes());
+
+        // PSTATE table at 0x100: 1 entry (P0), hs=6, bs=4, n=1, ss=6, sn=1
+        rom[0x100..0x106].copy_from_slice(&[0x50, 6, 4, 1, 6, 1]);
+        rom[0x106] = 0x0f; // P0
+        rom[0x10a..0x10c].copy_from_slice(&(base_mhz as u16).to_le_bytes());
+        let mm = 135u32 | (boost_mhz << 14);
+        rom[0x10c..0x110].copy_from_slice(&mm.to_le_bytes());
+
+        // VPSTATE table at 0x300: 2 entries (0=base, 1=boost), hs=10, es=4, n=2, ss=4, sn=1
+        rom[0x300..0x30a].copy_from_slice(&[0x10, 10, 4, 2, 4, 1, 1, 1, 0, 1]);
+        let r0 = 0x30a;
+        rom[r0 + 4..r0 + 8].copy_from_slice(&base_mhz.to_le_bytes());
+        let r1 = r0 + 8;
+        rom[r1 + 4..r1 + 8].copy_from_slice(&boost_mhz.to_le_bytes());
+
+        // VOLT_DEVICE table at 0x500: 1 entry, hs=4, es=28, n=1
+        rom[0x500..0x504].copy_from_slice(&[0x10, 4, 28, 1]);
+        rom[0x504] = 0x03; // PWM
+        rom[0x504 + 8..0x504 + 12].copy_from_slice(&vmin_uv.to_le_bytes());
+        rom[0x504 + 12..0x504 + 16].copy_from_slice(&vmax_uv.to_le_bytes());
+        rom
+    };
+
+    // V100-SXM2: 1530 MHz -> NDIV 204; raw VBIOS [300 mV, 1300 mV] clamps to [650 mV, 1050 mV].
+    let sxm2 = build_rom(1530, 1290, 300_000, 1_300_000);
+    let vb_sxm2 = Vbios::new(&sxm2, 0, sxm2.len() as u32, 0).unwrap();
+    let prof_sxm2 = extract_vbios_vf_profile(&vb_sxm2).expect("sxm2 vf profile");
+    assert_eq!(prof_sxm2.boost_gpc_mhz, 1530);
+    assert_eq!(prof_sxm2.base_gpc_mhz, 1290);
+    assert_eq!(prof_sxm2.min_gpc_mhz, 135);
+    assert_eq!(prof_sxm2.boost_gpc_ndiv, 204);
+    assert_eq!(
+        prof_sxm2.volt_min_uv,
+        crate::gpu::pmu_volt::MIN_SAFE_VOLT_UV
+    );
+    assert_eq!(
+        prof_sxm2.volt_max_uv,
+        crate::gpu::pmu_volt::MAX_SAFE_VOLT_UV
+    );
+
+    // V100-PCIe: 1380 MHz -> NDIV 184; custom max ceiling 950 mV respected.
+    let pcie = build_rom(1380, 1245, 650_000, 950_000);
+    let vb_pcie = Vbios::new(&pcie, 0, pcie.len() as u32, 0).unwrap();
+    let prof_pcie = extract_vbios_vf_profile(&vb_pcie).expect("pcie vf profile");
+    assert_eq!(prof_pcie.boost_gpc_mhz, 1380);
+    assert_eq!(prof_pcie.boost_gpc_ndiv, 184);
+    assert_eq!(prof_pcie.volt_max_uv, 950_000);
 }
