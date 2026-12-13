@@ -3539,11 +3539,20 @@ fn run_runtime_engines(
                                     );
                                     let idle_ndiv =
                                         gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
-                                    let active_ndiv_raw = gpc_lock.clamp_active_ndiv(
+                                    let wake_pl_cap = power_cap_gov.closed_loop_cap();
+                                    let active_ndiv_target = gpc_lock.clamp_active_ndiv(
                                         applied_gpc_ndiv.max(
                                             nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV,
                                         ),
                                     );
+                                    let active_ndiv_raw = if effective_pl_mw != 0
+                                        && wake_pl_cap > 0
+                                        && active_ndiv_target > wake_pl_cap
+                                    {
+                                        wake_pl_cap
+                                    } else {
+                                        active_ndiv_target
+                                    };
                                     let active_ndiv = if vf_active {
                                         cap_ndiv_for_pmu_volt_ceiling(
                                             active_ndiv_raw,
@@ -3945,8 +3954,11 @@ fn run_runtime_engines(
                                                     boost_dirty = false;
                                                     if gpc_lock.is_active() {
                                                         applied_gpc_ndiv = cur_ndiv;
-                                                        st.max_gpc_ndiv = cur_ndiv;
-                                                        tick_aux.last_target_gpc = cur_ndiv;
+                                                        let full_target = gpc_lock.clamp_active_ndiv(
+                                                            tick_aux.last_target_gpc.max(cur_ndiv),
+                                                        );
+                                                        st.max_gpc_ndiv = full_target;
+                                                        tick_aux.last_target_gpc = full_target;
                                                     }
                                                 }
                                             } else if idle_failed {

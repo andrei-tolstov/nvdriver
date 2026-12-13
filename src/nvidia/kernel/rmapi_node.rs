@@ -3809,6 +3809,69 @@ pub(crate) fn gpu_activity_epoch(gpu_id: u32) -> u32 {
         .unwrap_or(0)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn snapshot_e0af_locked_range(
+    node: &Node,
+    escape: u32,
+    top: &[u8],
+    params: &[u8],
+) -> Option<nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange> {
+    if escape == 0x2a
+        && top.len() >= 32
+        && u32::from_le_bytes([top[8], top[9], top[10], top[11]]) == 0x2080_e0af
+    {
+        node.escape_target_gpu_id(escape, top, params)
+            .and_then(|gid| node.gpus.facts(gid))
+            .map(|f| f.locked_gpc_range)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn publish_e0af_locked_range(
+    node: &mut Node,
+    escape: u32,
+    top: &mut [u8],
+    params: &[u8],
+    value: i32,
+    prev_locked_gpc_range: Option<nv_rs_core::gpu::gv100_p0_boost::LockedGpcRange>,
+) {
+    if value != 0 || escape != 0x2a || top.len() < 32 {
+        return;
+    }
+    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+    let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
+    if cmd != 0x2080_e0af || st != 0 {
+        return;
+    }
+    let Some(gid) = node.escape_target_gpu_id(escape, top, params) else {
+        return;
+    };
+    let Some(f) = node.gpus.facts_mut(gid) else {
+        return;
+    };
+    let lock = f.locked_gpc_range.to_ndiv_lock();
+    if set_gpu_locked_gpc_clocks(gid, lock) {
+        if lock.prevent_low_power_idle() {
+            signal_gpu_activity(gid);
+        }
+    } else {
+        if let Some(prev) = prev_locked_gpc_range {
+            f.locked_gpc_range = prev;
+        }
+        let err = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES
+            .0
+            .to_le_bytes();
+        top[28] = err[0];
+        top[29] = err[1];
+        top[30] = err[2];
+        top[31] = err[3];
+    }
+}
+
 #[inline]
 pub(crate) fn set_gpu_locked_gpc_clocks(
     gpu_id: u32,
@@ -5554,6 +5617,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             None
         };
         #[cfg(not(nv_rs_edu_guest))]
+        let prev_locked_gpc_range = snapshot_e0af_locked_range(&*node, escape, top, params);
+        #[cfg(not(nv_rs_edu_guest))]
         let value = (&mut *node).execute_full_kernel(
             &mut KernelOs,
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -5586,6 +5651,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 value,
             );
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        publish_e0af_locked_range(&mut *node, escape, top, params, value, prev_locked_gpc_range);
         #[cfg(nv_rs_edu_guest)]
         let _ = value;
         for (index, write) in pending.writes[..pending.count].iter().enumerate() {
@@ -5847,17 +5914,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         let mut local_interleave_req: Option<(u32, [u8; 4])> = None;
         #[cfg(not(nv_rs_edu_guest))]
-        let prev_locked_gpc_range = if escape == 0x2a
-            && top.len() >= 32
-            && u32::from_le_bytes([top[8], top[9], top[10], top[11]]) == 0x2080_e0af
-        {
-            (&*node)
-                .escape_target_gpu_id(escape, top, block(params, params_length))
-                .and_then(|gid| (&*node).gpus.facts(gid))
-                .map(|f| f.locked_gpc_range)
-        } else {
-            None
-        };
+        let prev_locked_gpc_range =
+            snapshot_e0af_locked_range(&*node, escape, top, block(params, params_length));
         #[cfg(not(nv_rs_edu_guest))]
         if escape == 0x2a
             && top.len() >= 32
@@ -6022,25 +6080,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                 publish_power_cap_mw(gid, f.power_limit_mw);
                             }
                         } else if cmd == 0x2080_e0af {
-                            if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
-                                let lock = f.locked_gpc_range.to_ndiv_lock();
-                                if set_gpu_locked_gpc_clocks(gid, lock) {
-                                    if lock.prevent_low_power_idle() {
-                                        signal_gpu_activity(gid);
-                                    }
-                                } else {
-                                    if let Some(prev) = prev_locked_gpc_range {
-                                        f.locked_gpc_range = prev;
-                                    }
-                                    let err = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES
-                                        .0
-                                        .to_le_bytes();
-                                    top[28] = err[0];
-                                    top[29] = err[1];
-                                    top[30] = err[2];
-                                    top[31] = err[3];
-                                }
-                            }
+                            publish_e0af_locked_range(
+                                &mut *node,
+                                escape,
+                                top,
+                                block(params, params_length),
+                                value,
+                                prev_locked_gpc_range,
+                            );
                         } else if (cmd & 0xffff_0000) == 0xa06f_0000
                             || (cmd & 0xffff_0000) == 0xc36f_0000
                             || (cmd & 0xffff_0000) == 0xa06c_0000

@@ -10962,6 +10962,18 @@ fn gv100_perf_limits_set_status_v2_locked_clocks() {
     assert_eq!(locked.min_khz, Some(1_000_000));
     assert_eq!(locked.max_khz, Some(1_425_000));
 
+    // Ceilings below the enforceable active P0 minimum (555 MHz) are rejected atomically.
+    let mut bad_ceil = build_e0af(&[
+        (min_id, ty_freq, 300_000, gpc),
+        (max_id, ty_freq, 300_000, gpc),
+    ]);
+    assert_eq!(
+        nvml_ctrl::perf_limits_set_status_v2(&mut locked, &mut bad_ceil),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(locked.min_khz, Some(1_000_000));
+    assert_eq!(locked.max_khz, Some(1_425_000));
+
     // Non-GPC clock domain -> INVALID_ARGUMENT without partial mutation.
     let mut bad_dom = build_e0af(&[
         (min_id, ty_freq, 900_000, gpc),

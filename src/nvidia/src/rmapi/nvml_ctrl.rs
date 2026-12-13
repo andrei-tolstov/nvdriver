@@ -1982,6 +1982,15 @@ pub fn perf_limits_set_status_v2(
         }
         i += 1;
     }
+    if let Some(max_khz) = next.max_khz {
+        // Active P0 operation cannot drop below `MIN_SAFE_GPC_NDIV` (555 MHz); reject ceilings
+        // that cannot be enforced under load rather than acknowledging an unenforceable ceiling.
+        if max_khz
+            < crate::gpu::gv100_p0_boost::ndiv_to_khz(crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
+        {
+            return status::INVALID_ARGUMENT;
+        }
+    }
     if let (Some(min_khz), Some(max_khz)) = (next.min_khz, next.max_khz) {
         if min_khz > max_khz {
             return status::INVALID_ARGUMENT;
