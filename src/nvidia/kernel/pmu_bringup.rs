@@ -3166,12 +3166,8 @@ fn run_runtime_engines(
                                     if lock_changed {
                                         tick_aux.last_clock_lock_epoch = cur_lock_epoch;
                                     }
-                                    let is_1hz_tick = tick_aux.slow_tick_div == 0 || lock_changed;
-                                    tick_aux.slow_tick_div = if is_1hz_tick {
-                                        1
-                                    } else {
-                                        (tick_aux.slow_tick_div + 1) % 5
-                                    };
+                                    let is_1hz_tick = tick_aux.slow_tick_div == 0;
+                                    tick_aux.slow_tick_div = (tick_aux.slow_tick_div + 1) % 5;
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
                                     let reported_pl_mw =
@@ -3185,7 +3181,7 @@ fn run_runtime_engines(
                                     } else {
                                         reported_pl_mw
                                     };
-                                    if is_1hz_tick {
+                                    if is_1hz_tick || lock_changed {
                                     // Live sysfs & voltage-cap P0 retuning: only run while the
                                     // idle governor is Active so a LowPower idle GPU (555 MHz /
                                     // NDIV 74) is never woken or ramped by a derated PWM cap or
@@ -3198,15 +3194,13 @@ fn run_runtime_engines(
                                         let raw_new_req_gpc = gpc_lock.clamp_active_ndiv(
                                             effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
                                         );
-                                        let new_req_gpc = if override_uv == 0
-                                            && volt_raised
-                                            && pmu_volt_loaded
-                                        {
-                                            pmu_volt::max_ndiv_for_volt_ceiling(
+                                        let new_req_gpc = if volt_raised && pmu_volt_loaded {
+                                            cap_ndiv_for_pmu_volt_ceiling(
                                                 raw_new_req_gpc,
+                                                override_uv,
                                                 vbios_vmax,
+                                                boot_volt_cap,
                                             )
-                                            .unwrap_or_else(|| raw_new_req_gpc.min(boot_volt_cap))
                                             .min(tick_aux.wake_fallback_cap)
                                         } else {
                                             raw_new_req_gpc.min(tick_aux.wake_fallback_cap)
@@ -3397,6 +3391,7 @@ fn run_runtime_engines(
                                         tick_aux.last_target_gpc
                                     };
                                     tick_aux.last_target_gpc = new_gpc;
+                                    if is_1hz_tick {
                                     // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
                                     // SBE/DBE triggers adaptive HBM2 stability backoff.
                                     let (ecc_sbe, ecc_dbe) = poll_and_publish_ecc(regs);
@@ -3503,8 +3498,14 @@ fn run_runtime_engines(
                                             }
                                         }
                                     }
-                                    let hw_util = pmu_pmgr::sample_hw_idle_utilization(regs);
-                                    tick_aux.last_hw_util = hw_util;
+                                    }
+                                    let hw_util = if is_1hz_tick {
+                                        let u = pmu_pmgr::sample_hw_idle_utilization(regs);
+                                        tick_aux.last_hw_util = u;
+                                        u
+                                    } else {
+                                        tick_aux.last_hw_util
+                                    };
                                     let cur_activity_epoch =
                                         crate::rmapi_node::gpu_activity_epoch(this_gpu_id);
                                     let activity_seen =
@@ -3517,6 +3518,7 @@ fn run_runtime_engines(
                                     // and wake immediately on hardware utilization or RM activity.
                                     let util_pct = hw_util.map(|(g, _)| g).unwrap_or(100);
                                     let vf_active = volt_raised && pmu_volt_loaded;
+                                    let (_, idle_vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
                                     let base_idle_ndiv = pmu_pmgr::idle_gpc_ndiv_for_khz_with_vf(
                                         unsafe { nv_rs_idle_pstate_gpc_khz() },
                                         vf_active,
@@ -3529,7 +3531,13 @@ fn run_runtime_engines(
                                         ),
                                     );
                                     let active_ndiv = if vf_active {
-                                        active_ndiv_raw.min(tick_aux.wake_fallback_cap)
+                                        cap_ndiv_for_pmu_volt_ceiling(
+                                            active_ndiv_raw,
+                                            override_uv,
+                                            idle_vbios_vmax,
+                                            boot_volt_cap,
+                                        )
+                                        .min(tick_aux.wake_fallback_cap)
                                     } else {
                                         nv_rs_core::gpu::gv100_p0_boost::clamp_p0_gpc_ndiv_for_volt_cap(
                                             active_ndiv_raw,
@@ -3545,13 +3553,14 @@ fn run_runtime_engines(
                                         let mut idle_applied: Option<(pmu_pmgr::IdlePstateMode, u16, u32)> = None;
                                         let mut idle_failed = false;
                                         let mut idle_state_copy = p0_restore;
-                                        let _ = idle_gov.tick_tracking_live_ndiv(
+                                        let _ = idle_gov.tick_tracking_live_ndiv_paced(
                                             idle_enabled,
                                             unsafe { nv_rs_idle_pstate_delay_s() },
                                             util_pct,
                                             activity_seen || tick_aux.wake_pending,
                                             idle_ndiv,
                                             active_ndiv,
+                                            is_1hz_tick,
                                             p0_restore.as_mut().map(|st| &mut st.cur_gpc_ndiv),
                                             |mode, target_ndiv| {
                                                 p0_touched = true;
@@ -3818,20 +3827,17 @@ fn run_runtime_engines(
                                                         }
                                                         let (vbios_vmin, vbios_vmax) =
                                                             vbios_vf_volt_bounds(vbios_vf);
-                                                        let mut wake_ndiv = if override_uv == 0
-                                                            && volt_raised
-                                                            && pmu_volt_loaded
-                                                        {
-                                                            pmu_volt::max_ndiv_for_volt_ceiling(
-                                                                target_ndiv,
-                                                                vbios_vmax,
-                                                            )
-                                                            .unwrap_or_else(|| {
-                                                                target_ndiv.min(boot_volt_cap)
-                                                            })
-                                                        } else {
-                                                            target_ndiv
-                                                        };
+                                                        let mut wake_ndiv =
+                                                            if volt_raised && pmu_volt_loaded {
+                                                                cap_ndiv_for_pmu_volt_ceiling(
+                                                                    target_ndiv,
+                                                                    override_uv,
+                                                                    vbios_vmax,
+                                                                    boot_volt_cap,
+                                                                )
+                                                            } else {
+                                                                target_ndiv
+                                                            };
                                                         let mut wake_volt_ok = true;
                                                         #[cfg(not(nv_rs_edu_guest))]
                                                         if volt_raised && pmu_volt_loaded {
@@ -3845,6 +3851,16 @@ fn run_runtime_engines(
                                                                 &mut pending_pmu_volt,
                                                                 &mut live_volt_uv,
                                                             );
+                                                            if wake_volt_ok
+                                                                && wake_ndiv > boot_volt_cap
+                                                                && !rail_supports_ndiv(
+                                                                    volt_raised,
+                                                                    live_volt_uv,
+                                                                    wake_ndiv,
+                                                                )
+                                                            {
+                                                                wake_volt_ok = false;
+                                                            }
                                                             if wake_volt_ok {
                                                                 tick_aux.wake_fallback_cap =
                                                                     u16::MAX;
@@ -3951,7 +3967,9 @@ fn run_runtime_engines(
                                     // fights IdlePstateGovernor in LowPower mode (#169), and cap
                                     // thermal Full-tier restore to the active power-cap ceiling so
                                     // thermal restoration never overshoots `-pl` (#853).
-                                    if idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
+                                    if is_1hz_tick
+                                        && idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
+                                    {
                                         tick_aux.wake_pending = false;
                                         tick_aux.pending_idle_volt_uv = 0;
                                         tick_aux.pending_idle_volt_ndiv = 0;
@@ -5414,6 +5432,22 @@ fn effective_v100_p0_gpc_ndiv(
 
 fn rail_supports_ndiv(volt_raised: bool, live_volt_uv: Option<u32>, ndiv: u16) -> bool {
     volt_raised && live_volt_uv.is_some_and(|v| v >= pmu_volt::target_volt_uv_for_ndiv(ndiv))
+}
+
+#[inline]
+fn cap_ndiv_for_pmu_volt_ceiling(
+    target_ndiv: u16,
+    override_uv: u32,
+    vbios_vmax: u32,
+    boot_volt_cap: u16,
+) -> u16 {
+    let volt_ceil = if override_uv != 0 {
+        pmu_volt::clamp_safe_volt_uv(override_uv)
+    } else {
+        vbios_vmax
+    };
+    pmu_volt::max_ndiv_for_volt_ceiling(target_ndiv, volt_ceil)
+        .unwrap_or_else(|| target_ndiv.min(boot_volt_cap))
 }
 
 /// Reports a `v100_p0_gpc_ndiv` request that the boot-voltage cap lowered (#367).
