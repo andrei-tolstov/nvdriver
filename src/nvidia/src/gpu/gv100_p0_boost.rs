@@ -90,13 +90,9 @@ pub const fn ndiv_to_khz(ndiv: u16) -> u32 {
     (ndiv as u32) * 7_500
 }
 
-/// Converts a GV100 GPC clock frequency in kHz to the nearest NAFLL NDIV (`7.5 MHz` step),
-/// clamped to `[MIN_IDLE_GPC_NDIV, MAX_SAFE_GPC_NDIV]` (`135.0..=1530.0 MHz`).
-///
-/// Monotonic: `a <= b` always implies `khz_to_gpc_ndiv(a) <= khz_to_gpc_ndiv(b)`.
+/// Clamps a raw NDIV value into `[MIN_IDLE_GPC_NDIV, MAX_SAFE_GPC_NDIV]` (`135.0..=1530.0 MHz`).
 #[inline]
-pub const fn khz_to_gpc_ndiv(khz: u32) -> u16 {
-    let ndiv = khz.saturating_add(3_750) / 7_500;
+const fn clamp_gpc_ndiv(ndiv: u32) -> u16 {
     if ndiv < MIN_IDLE_GPC_NDIV as u32 {
         MIN_IDLE_GPC_NDIV
     } else if ndiv > MAX_SAFE_GPC_NDIV as u32 {
@@ -104,6 +100,27 @@ pub const fn khz_to_gpc_ndiv(khz: u32) -> u16 {
     } else {
         ndiv as u16
     }
+}
+
+/// Converts a GV100 GPC clock frequency in kHz to the nearest NAFLL NDIV (`7.5 MHz` step),
+/// clamped to `[MIN_IDLE_GPC_NDIV, MAX_SAFE_GPC_NDIV]` (`135.0..=1530.0 MHz`).
+///
+/// Monotonic: `a <= b` always implies `khz_to_gpc_ndiv(a) <= khz_to_gpc_ndiv(b)`.
+#[inline]
+pub const fn khz_to_gpc_ndiv(khz: u32) -> u16 {
+    clamp_gpc_ndiv(khz.saturating_add(3_750) / 7_500)
+}
+
+/// Rounds a GV100 GPC floor frequency UP to the lowest NAFLL NDIV `>= khz` (clamped).
+#[inline]
+const fn ceil_khz_to_gpc_ndiv(khz: u32) -> u16 {
+    clamp_gpc_ndiv(khz.saturating_add(7_499) / 7_500)
+}
+
+/// Rounds a GV100 GPC ceiling frequency DOWN to the highest NAFLL NDIV `<= khz` (clamped).
+#[inline]
+const fn floor_khz_to_gpc_ndiv(khz: u32) -> u16 {
+    clamp_gpc_ndiv(khz / 7_500)
 }
 
 /// User-configured GV100 GPC locked clock range (`0x2080e0af` / `nvidia-smi -lgc`, `-rgc`),
@@ -122,17 +139,42 @@ impl LockedGpcRange {
     };
 
     /// Quantizes the kHz bounds into a packed NDIV lock for the GV100 clock governor.
+    ///
+    /// Rounds inward (`min` up, `max` down) whenever at least one `7.5 MHz` hardware step
+    /// lies inside `[min_khz, max_khz]` so a floor is never rounded down nor a ceiling
+    /// rounded up. For narrow sub-step ranges with no exact grid point inside (e.g.
+    /// `nvidia-smi -lgc 1000,1000`), snaps both bounds to the nearest hardware step to
+    /// match stock `nvidia-smi -lgc` behavior.
     #[inline]
     pub const fn to_ndiv_lock(self) -> GpcClockLock {
-        let min_ndiv = match self.min_khz {
-            Some(khz) => khz_to_gpc_ndiv(khz),
-            None => 0,
-        };
-        let max_ndiv = match self.max_khz {
-            Some(khz) => khz_to_gpc_ndiv(khz),
-            None => 0,
-        };
-        GpcClockLock { min_ndiv, max_ndiv }
+        match (self.min_khz, self.max_khz) {
+            (None, None) => GpcClockLock::UNLOCKED,
+            (Some(min_khz), None) => GpcClockLock {
+                min_ndiv: ceil_khz_to_gpc_ndiv(min_khz),
+                max_ndiv: 0,
+            },
+            (None, Some(max_khz)) => GpcClockLock {
+                min_ndiv: 0,
+                max_ndiv: floor_khz_to_gpc_ndiv(max_khz),
+            },
+            (Some(min_khz), Some(max_khz)) => {
+                let lo = ceil_khz_to_gpc_ndiv(min_khz);
+                let hi = floor_khz_to_gpc_ndiv(max_khz);
+                if lo <= hi {
+                    GpcClockLock {
+                        min_ndiv: lo,
+                        max_ndiv: hi,
+                    }
+                } else {
+                    let mid = min_khz.saturating_add(max_khz.saturating_sub(min_khz) / 2);
+                    let snap = khz_to_gpc_ndiv(mid);
+                    GpcClockLock {
+                        min_ndiv: snap,
+                        max_ndiv: snap,
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3164,5 +3206,26 @@ mod tests {
         assert_eq!(lock_low.clamp_idle_ndiv(40, true), 30);
         assert_eq!(lock_low.clamp_idle_ndiv(74, false), MIN_SAFE_GPC_NDIV);
         assert_eq!(lock_low.clamp_active_ndiv(190), MIN_SAFE_GPC_NDIV);
+
+        // Off-grid range `[1000, 1205]` MHz rounds strictly inward to `[1005.0, 1200.0]` MHz
+        // (134..=160) so floor never rounds down and ceiling never rounds up.
+        let inward = LockedGpcRange {
+            min_khz: Some(1_000_000),
+            max_khz: Some(1_205_000),
+        }
+        .to_ndiv_lock();
+        assert_eq!(inward.min_ndiv, 134);
+        assert_eq!(inward.max_ndiv, 160);
+        assert!(ndiv_to_khz(inward.min_ndiv) >= 1_000_000);
+        assert!(ndiv_to_khz(inward.max_ndiv) <= 1_205_000);
+
+        // Sub-step single-value lock `-lgc 1000,1000` snaps to nearest 7.5 MHz grid point (133 = 997.5 MHz).
+        let single_offgrid = LockedGpcRange {
+            min_khz: Some(1_000_000),
+            max_khz: Some(1_000_000),
+        }
+        .to_ndiv_lock();
+        assert_eq!(single_offgrid.min_ndiv, 133);
+        assert_eq!(single_offgrid.max_ndiv, 133);
     }
 }

@@ -3230,6 +3230,19 @@ fn run_runtime_engines(
                                         let mut retune_khz = None;
                                         let mut retune_saved = None;
                                         let mut retune_failed = false;
+                                        // Never write above the active board-power governor cap on
+                                        // a direct retune (e.g. a lock-floor raise while `-pl` / TDP
+                                        // capping is active): let the board-power loop below ramp
+                                        // upward only when power headroom allows.
+                                        let pl_cap = power_cap_gov.closed_loop_cap();
+                                        let pl_capped_up = effective_pl_mw != 0
+                                            && pl_cap > 0
+                                            && new_req_gpc > pl_cap;
+                                        let immediate_req_gpc = if pl_capped_up {
+                                            pl_cap
+                                        } else {
+                                            new_req_gpc
+                                        };
                                         // Gate clocks above the boot-voltage clamp on the rail
                                         // actually applied now, not solely the startup flag, so
                                         // a sysfs write after a power-cap voltage downstep cannot
@@ -3237,10 +3250,10 @@ fn run_runtime_engines(
                                         let live_volt_supports_req = rail_supports_ndiv(
                                             volt_raised,
                                             live_volt_uv,
-                                            new_req_gpc,
+                                            immediate_req_gpc,
                                         );
                                         let gpc_step = gpc_clamp_notice.retune_with_cap_dirty(
-                                            new_req_gpc,
+                                            immediate_req_gpc,
                                             live_volt_supports_req,
                                             tick_volt_cap,
                                             applied_gpc_ndiv,
@@ -3355,7 +3368,7 @@ fn run_runtime_engines(
                                         if gpc_step.report_clamp {
                                             log_p0_gpc_clamp(
                                                 regs.pci_token(),
-                                                new_req_gpc,
+                                                immediate_req_gpc,
                                                 gpc_step.notice_ndiv(
                                                     p0_restore.as_ref().map(|st| st.cur_gpc_ndiv),
                                                 ),
@@ -3372,14 +3385,15 @@ fn run_runtime_engines(
                                                 );
                                             }
                                         }
-                                        if volt_raised
-                                            && pmu_volt_loaded
-                                            && !live_volt_supports_req
+                                        if pl_capped_up
+                                            || (volt_raised
+                                                && pmu_volt_loaded
+                                                && !live_volt_supports_req)
                                         {
-                                            // Keep the live-voltage safety clamp on the immediate
-                                            // retune above, but preserve the configured target so
-                                            // the voltage-first power-cap loop can raise the rail
-                                            // and recover toward it once headroom returns.
+                                            // Keep the power-governor / live-voltage safety clamp
+                                            // on the immediate retune above, but preserve the
+                                            // configured target so the voltage-first power-cap
+                                            // loop can ramp up once power & rail headroom allow.
                                             new_req_gpc
                                         } else if gpc_step.retuned {
                                             gpc_step.applied
