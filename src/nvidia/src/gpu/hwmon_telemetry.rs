@@ -564,17 +564,6 @@ pub const fn pwm_u8_to_fxp16_16(pwm: u8) -> u32 {
     ((pwm as u32) * 0x1_0000 + 127) / 255
 }
 
-/// Zeroes `params[..len]` with explicit byte stores (avoiding `memset` in `#![no_std]` kernel).
-#[inline(always)]
-fn zero_bytes_no_memset(params: &mut [u8], len: usize) {
-    let n = len.min(params.len());
-    let mut i = 0usize;
-    while i < n {
-        params[i] = core::hint::black_box(0u8);
-        i += 1;
-    }
-}
-
 /// Encodes `NV2080_CTRL_CMD_FAN_COOLER_GET_INFO` (`0x2080_852e`, 528 B) for NVML.
 /// Zeroes the header and `coolers[0]` entry before writing `coolerMask` at `+0x00`
 /// (verified from `libnvidia-ml.so.580.178.04`).
@@ -582,7 +571,7 @@ pub fn encode_fan_cooler_info(params: &mut [u8], cooler_mask: u32) -> bool {
     if params.len() < LEN_FAN_COOLER_GET_INFO {
         return false;
     }
-    zero_bytes_no_memset(params, 0x40);
+    crate::le::idx::zero(&mut params[..0x40]);
     wr32(params, 0x00, cooler_mask);
     wr32(params, 0x04, 0);
     // NVML 580.178.04 reads `coolerMask` at `+0x08` (`mov -0x238(%rbp),%eax` from `-0x240(%rbp)`).
@@ -611,7 +600,7 @@ pub fn encode_fan_cooler_status(
         Some(p) => pwm_u8_to_fxp16_16(p),
         None => 0,
     };
-    zero_bytes_no_memset(params, 0x3c);
+    crate::le::idx::zero(&mut params[..0x3c]);
     wr32(params, 0x00, 0x1);
     wr32(params, 0x04, 0x1);
     wr32(params, 0x08, 0);

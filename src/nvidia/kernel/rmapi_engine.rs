@@ -66,6 +66,8 @@ unsafe extern "C" {
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_hwmon_get_fan(gpu_id: u32, out_rpm: *mut u32, out_pwm: *mut u32) -> u32;
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
@@ -11383,15 +11385,8 @@ impl LiveEnginePool {
                 if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_INFO
                     && !matches!(eng.arch_mode, EngineArchMode::GspRm(_)) =>
             {
-                #[cfg(not(test))]
+                #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                 {
-                    unsafe extern "C" {
-                        fn nv_rs_hwmon_get_fan(
-                            gpu_id: u32,
-                            out_rpm: *mut u32,
-                            out_pwm: *mut u32,
-                        ) -> u32;
-                    }
                     let mut rpm = 0u32;
                     let mut pwm = 0u32;
                     let mask = unsafe { nv_rs_hwmon_get_fan(eng.gpu_id, &mut rpm, &mut pwm) };
@@ -11406,18 +11401,11 @@ impl LiveEnginePool {
                 if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_STATUS
                     && !matches!(eng.arch_mode, EngineArchMode::GspRm(_)) =>
             {
-                #[cfg(not(test))]
+                #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                 {
                     use nv_rs_core::gpu::hwmon_telemetry::{
                         VALID_FAN_PWM, VALID_FAN_RPM, encode_fan_cooler_status,
                     };
-                    unsafe extern "C" {
-                        fn nv_rs_hwmon_get_fan(
-                            gpu_id: u32,
-                            out_rpm: *mut u32,
-                            out_pwm: *mut u32,
-                        ) -> u32;
-                    }
                     let mut rpm = 0u32;
                     let mut pwm = 0u32;
                     let mask = unsafe { nv_rs_hwmon_get_fan(eng.gpu_id, &mut rpm, &mut pwm) };
