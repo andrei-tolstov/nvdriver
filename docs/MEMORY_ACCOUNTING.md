@@ -115,8 +115,10 @@ a configurable top-of-VRAM reservation controlled by the read-only module parame
 MiB for 2 MiB BAR1 huge-page alignment, with a 48 MiB top guard inside it) regardless of board
 size, so the Maxwell/Pascal formula above must not be applied to GV100 boards. Setting
 `v100_internal_vram_mb=256` reduces `memory.reserved` from 512 MiB to 256 MiB (+256 MiB available
-to CUDA per card); bring-up notes `0x4957_0001` / `0x4957_0002` report the internal window size
-and KiB consumed at activate/deactivate. Below a 1 GiB effective `vram_limit_mb` clamp the
+to CUDA per card); bring-up notes `0x4957_0001` / `0x4957_0002` report the internal allocator
+window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `475136 KiB` =
+`464 MiB` at `512`, `212992 KiB` = `208 MiB` at `256`, `147456 KiB` = `144 MiB` at `192`) and
+bump-cursor KiB consumed at activate/deactivate. Below a 1 GiB effective `vram_limit_mb` clamp the
 GV100 window ignores `v100_internal_vram_mb` and scales proportionally (a 512 MiB effective limit
 reserves 160 MiB) instead of the fixed reserve.
 

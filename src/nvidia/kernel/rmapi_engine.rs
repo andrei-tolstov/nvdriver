@@ -24435,4 +24435,37 @@ mod tests {
             status::NOT_SUPPORTED
         );
     }
+
+    #[test]
+    fn internal_window_used_bytes_tracks_alloc_rollback_and_custom_reserve() {
+        let mut eng = LiveEngine::new();
+        let (cursor, floor, _) =
+            nv_rs_core::mmu::vram::gv100_vram_window_with_reserve(32u64 << 30, 256);
+        eng.vram_cursor = cursor;
+        eng.vram_cursor_init = cursor;
+        eng.vram_floor = floor;
+        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 208 << 20);
+        assert_eq!(eng.internal_window_used_bytes(), 0);
+
+        let saved = eng.vram_cursor;
+        let a = eng.alloc_vram(0x1000, 0x1000).expect("first 4 KiB alloc");
+        assert_eq!(a, cursor - 0x1000);
+        assert_eq!(eng.internal_window_used_bytes(), 0x1000);
+
+        let b = eng.alloc_vram(0x2000, 0x1000).expect("second 8 KiB alloc");
+        assert_eq!(b, cursor - 0x3000);
+        assert_eq!(eng.internal_window_used_bytes(), 0x3000);
+
+        // Rolling back vram_cursor on a failed bring-up step restores used bytes to 0.
+        eng.vram_cursor = saved;
+        assert_eq!(eng.internal_window_used_bytes(), 0);
+
+        // Legacy window initializes vram_cursor_init identically and reports 0 used initially.
+        let (leg_cursor, leg_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(16u64 << 30);
+        eng.vram_cursor = leg_cursor;
+        eng.vram_cursor_init = leg_cursor;
+        eng.vram_floor = leg_floor;
+        assert_eq!(eng.vram_cursor_init - eng.vram_floor, 464 << 20);
+        assert_eq!(eng.internal_window_used_bytes(), 0);
+    }
 }

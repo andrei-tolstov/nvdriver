@@ -384,7 +384,8 @@ pub const GV100_INTERNAL_RESERVE_MB_MAX: u32 = 1024;
 
 /// Maps the `v100_internal_vram_mb` module parameter to the effective reserve in MiB:
 /// `0` selects the default, anything else is clamped to `[MIN, MAX]` and rounded up to an
-/// even MiB so the user heap ends on a 2 MiB boundary (BAR1 identity map uses 2 MiB pages).
+/// even MiB so the user heap ends on a 2 MiB boundary whenever `vram_usable` is 2 MiB-aligned
+/// (BAR1 identity map uses 2 MiB pages).
 #[inline]
 pub const fn clamp_gv100_internal_reserve_mb(mb: u32) -> u32 {
     if mb == 0 {
@@ -1305,6 +1306,14 @@ mod tests {
                 let (cursor, floor, video_last) = gv100_vram_window_with_reserve(usable, mb);
                 assert!(video_last < floor && floor < cursor && cursor < usable);
                 assert_eq!(floor % (2 << 20), 0);
+            }
+        }
+        // Odd-MiB vram_limit_mb ceilings still keep strict ordering without underflow.
+        for odd_mb in [1025u64, 1501] {
+            let usable = odd_mb << 20;
+            for mb in [0u32, 192, 256, 512, 1024] {
+                let (cursor, floor, video_last) = gv100_vram_window_with_reserve(usable, mb);
+                assert!(video_last < floor && floor < cursor && cursor < usable);
             }
         }
         // Sub-1 GiB clamps ignore the parameter.
