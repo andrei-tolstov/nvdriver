@@ -6217,7 +6217,10 @@ impl LiveEngine {
         self.vram_cursor_init.saturating_sub(self.vram_cursor)
     }
 
-    /// Read-only diagnostic: logs window size and bytes used (KiB) as two bring-up notes.
+    /// Read-only diagnostic: logs allocator window size (excluding the 48 MiB top guard) and
+    /// bump-cursor usage in KiB as a bring-up note pair. Intentionally called at both `activate`
+    /// and `deactivate` with the same codes (`0x4957_0001`/`0x4957_0002`) so `dmesg` brackets
+    /// initial bring-up cost vs teardown usage.
     fn note_internal_window(&self) {
         if self.pci.is_null() {
             return;
