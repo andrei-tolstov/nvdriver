@@ -587,12 +587,9 @@ pub fn encode_fan_cooler_info(params: &mut [u8], cooler_mask: u32) -> bool {
 /// - `+0x10`: `coolers[0].levelMin` (UFXP16.16, `0`)
 /// - `+0x14`: `coolers[0].levelMax` (UFXP16.16, `0x10000` = 100%)
 /// - `+0x18`: `coolers[0].levelCurrent` (UFXP16.16, `0..=0x10000`)
+///
 /// Zeroes header + `coolers[0]` (`0x00..0x3c`) so dirty caller buffers never leak stale fields.
-pub fn encode_fan_cooler_status(
-    params: &mut [u8],
-    rpm: Option<u32>,
-    pwm_u8: Option<u8>,
-) -> bool {
+pub fn encode_fan_cooler_status(params: &mut [u8], rpm: Option<u32>, pwm_u8: Option<u8>) -> bool {
     if params.len() < LEN_FAN_COOLER_GET_STATUS {
         return false;
     }
