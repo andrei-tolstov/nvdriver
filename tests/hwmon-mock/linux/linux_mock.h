@@ -120,6 +120,19 @@ static inline int kstrtouint(const char *s, unsigned int base, unsigned int *res
     *res = v;
     return 0;
 }
+static inline int kstrtoint(const char *s, unsigned int base, int *res)
+{
+    char *end = NULL;
+    long v;
+    (void)base;
+    if (!s || !*s)
+        return -22;
+    v = strtol(s, &end, 10);
+    if (end == s || (*end != '\0' && *end != '\n'))
+        return -22;
+    *res = (int)v;
+    return 0;
+}
 static inline int param_get_uint(char *buffer, const struct kernel_param *kp)
 {
     return snprintf(buffer, 32, "%u\n", *(unsigned int *)kp->arg);
@@ -150,10 +163,13 @@ struct attribute_group { const char *name; struct attribute **attrs; };
 struct device_attribute {
     struct attribute attr;
     ssize_t (*show)(struct device *dev, struct device_attribute *attr, char *buf);
+    ssize_t (*store)(struct device *dev, struct device_attribute *attr, const char *buf, size_t count);
 };
 #define __stringify(x) #x
 #define __ATTR_RO(_name) { .attr = { .name = __stringify(_name), .mode = 0444 }, .show = _name##_show }
+#define __ATTR_RW(_name) { .attr = { .name = __stringify(_name), .mode = 0644 }, .show = _name##_show, .store = _name##_store }
 #define DEVICE_ATTR_RO(_name) struct device_attribute dev_attr_##_name = __ATTR_RO(_name)
+#define DEVICE_ATTR_RW(_name) struct device_attribute dev_attr_##_name = __ATTR_RW(_name)
 #define ATTRIBUTE_GROUPS(_name) \
     static const struct attribute_group _name##_group = { .attrs = _name##_attrs }; \
     static const struct attribute_group *const _name##_groups[] = { &_name##_group, NULL }

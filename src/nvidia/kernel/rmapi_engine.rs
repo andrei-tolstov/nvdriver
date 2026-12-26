@@ -74,6 +74,8 @@ unsafe extern "C" {
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_hwmon_get_fan(gpu_id: u32, out_rpm: *mut u32, out_pwm: *mut u32) -> u32;
     fn nv_rs_os_schedule_tick();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -11973,6 +11975,50 @@ impl LiveEnginePool {
                 params[2] = b[2];
                 params[3] = b[3];
                 Some(NvStatus::OK)
+            }
+            // NV2080_CTRL_CMD_FAN_COOLER_GET_INFO (`0x2080_852e`, 528 B) &
+            // NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (`0x2080_852f`, 776 B):
+            // Surface live cooling fan RPM/PWM (native or externally fed via hwmon ext_fan_*)
+            // to NVML (`nvidia-smi` / `nvtop`). Falls through when no fresh fan telemetry exists.
+            0x2080_852e
+                if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_INFO
+                    && !matches!(eng.arch_mode, EngineArchMode::GspRm(_)) =>
+            {
+                #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+                {
+                    let mut rpm = 0u32;
+                    let mut pwm = 0u32;
+                    // SAFETY: `nv_rs_hwmon_get_fan` takes valid stack pointers and does not retain them.
+                    let mask = unsafe { nv_rs_hwmon_get_fan(eng.gpu_id, &mut rpm, &mut pwm) };
+                    if mask != 0 {
+                        let _ =
+                            nv_rs_core::gpu::hwmon_telemetry::encode_fan_cooler_info(params, 0x1);
+                        return Some(NvStatus::OK);
+                    }
+                }
+                None
+            }
+            0x2080_852f
+                if params.len() >= nv_rs_core::gpu::hwmon_telemetry::LEN_FAN_COOLER_GET_STATUS
+                    && !matches!(eng.arch_mode, EngineArchMode::GspRm(_)) =>
+            {
+                #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+                {
+                    use nv_rs_core::gpu::hwmon_telemetry::{
+                        FAN_VALID_PWM, FAN_VALID_RPM, encode_fan_cooler_status,
+                    };
+                    let mut rpm = 0u32;
+                    let mut pwm = 0u32;
+                    // SAFETY: `nv_rs_hwmon_get_fan` takes valid stack pointers and does not retain them.
+                    let mask = unsafe { nv_rs_hwmon_get_fan(eng.gpu_id, &mut rpm, &mut pwm) };
+                    if mask != 0 {
+                        let rpm_opt = ((mask & FAN_VALID_RPM) != 0).then_some(rpm);
+                        let pwm_opt = ((mask & FAN_VALID_PWM) != 0).then_some(pwm.min(255) as u8);
+                        let _ = encode_fan_cooler_status(params, rpm_opt, pwm_opt);
+                        return Some(NvStatus::OK);
+                    }
+                }
+                None
             }
             _ => None,
         }

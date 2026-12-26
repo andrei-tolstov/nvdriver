@@ -105,6 +105,11 @@ void nv_rs_hwmon_invalidate_volt(u32 gpu_id);
 /* Update per-GPU live fan PWM (0..=255) and tachometer RPM; omitted bits clear stale readings. */
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm);
 
+/* Read fresh fan telemetry (native or externally fed via ext_fan_rpm/ext_fan_pct).
+ * Returns bitmask of valid channels (NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM),
+ * or 0 if no fresh fan telemetry is available. */
+u32 nv_rs_hwmon_get_fan(u32 gpu_id, u32 *out_rpm, u32 *out_pwm);
+
 /* Called from Rust GSP-RM control mirroring (zero extra RPCs) to publish partial/full snapshots. */
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample);
 

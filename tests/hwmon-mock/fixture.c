@@ -1877,6 +1877,54 @@ static void test_fan_pwm_and_rpm_channels(void)
     nv_rs_hwmon_unregister_dev(&mock_dev_other);
 }
 
+static void test_ext_motherboard_fan_feed_and_get_fan(void)
+{
+    long v = 0;
+    u32 rpm = 0, pwm = 0;
+    char buf[64];
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 35) == 0, "register ext fan slot");
+    mock_set_hwmon_ext_fan_ttl_ms(10000);
+
+    CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "1650\n", 5) == 5,
+          "ext_fan_rpm accepts valid RPM");
+    CHECK(ext_fan_pct_store(&mock_dev, &dev_attr_ext_fan_pct, "50\n", 3) == 3,
+          "ext_fan_pct accepts valid percentage");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &v) == 0 && v == 1650,
+          "fan1_input reflects ext_fan_rpm");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &v) == 0 && v == 128,
+          "pwm1 reflects ext_fan_pct (50% -> 128)");
+    CHECK(ext_fan_rpm_show(&mock_dev, &dev_attr_ext_fan_rpm, buf) > 0 && strcmp(buf, "1650\n") == 0,
+          "ext_fan_rpm_show prints RPM");
+    CHECK(ext_fan_pct_show(&mock_dev, &dev_attr_ext_fan_pct, buf) > 0 && strcmp(buf, "50\n") == 0,
+          "ext_fan_pct_show prints pct");
+    CHECK(nv_rs_hwmon_get_fan(35, &rpm, &pwm) ==
+              (NV_RS_HWMON_FAN_VALID_RPM | NV_RS_HWMON_FAN_VALID_PWM) &&
+          rpm == 1650 && pwm == 128,
+          "nv_rs_hwmon_get_fan returns fresh external RPM and PWM");
+
+    CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "99999\n", 6) == -EINVAL,
+          "ext_fan_rpm rejects out-of-range RPM");
+    CHECK(ext_fan_pct_store(&mock_dev, &dev_attr_ext_fan_pct, "101\n", 4) == -EINVAL,
+          "ext_fan_pct rejects >100%");
+
+    mock_jiffies += msecs_to_jiffies(10001);
+    CHECK(nv_rs_hwmon_get_fan(35, &rpm, &pwm) == 0 && rpm == 0 && pwm == 0,
+          "expired ext fan returns 0 from get_fan");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &v) == -ENODATA,
+          "expired ext_fan_rpm returns -ENODATA");
+
+    CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "1200\n", 5) == 5,
+          "re-arm ext_fan_rpm");
+    CHECK(ext_fan_rpm_store(&mock_dev, &dev_attr_ext_fan_rpm, "-1\n", 3) == 3,
+          "ext_fan_rpm -1 clears reading");
+    CHECK(nv_rs_hwmon_get_fan(35, &rpm, &pwm) == 0,
+          "cleared ext_fan_rpm returns 0 from get_fan");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -1960,6 +2008,7 @@ int main(void)
     test_reregister_does_not_reinit_sample_lock();
     test_preempted_direct_publishers_recheck_slot_under_lock();
     test_fan_pwm_and_rpm_channels();
+    test_ext_motherboard_fan_feed_and_get_fan();
 #else
     test_disabled_hwmon_stubs();
 #endif

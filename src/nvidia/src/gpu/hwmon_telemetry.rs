@@ -96,6 +96,68 @@ pub const VALID_LIMITS_LIVE: u32 = 1 << 14;
 /// times, so a delay between the poll and the adapter's copy does not extend their life.
 pub const VALID_SOURCE_AGE: u32 = 1 << 15;
 
+/// Bitmask bits for `nv_rs_hwmon_update_fan()` / `nv_rs_hwmon_get_fan()` (must match `hwmon_adapter.h`).
+pub const FAN_VALID_PWM: u32 = 1 << 0;
+pub const FAN_VALID_RPM: u32 = 1 << 1;
+
+/// `NV2080_CTRL_CMD_FAN_COOLER_GET_INFO` (`0x2080_852e`) parameter size in bytes.
+pub const LEN_FAN_COOLER_GET_INFO: usize = 528;
+/// `NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS` (`0x2080_852f`) parameter size in bytes.
+pub const LEN_FAN_COOLER_GET_STATUS: usize = 776;
+
+/// Converts a Linux `hwmon` `pwm1` value (`0..=255`) to NVIDIA UFXP16.16 fan level
+/// (`0x0000..=0x10000`, where `0x10000` == 100%).
+#[inline(always)]
+pub const fn pwm_u8_to_fxp16_16(pwm: u8) -> u32 {
+    ((pwm as u32) * 0x1_0000 + 127) / 255
+}
+
+/// Encodes `NV2080_CTRL_CMD_FAN_COOLER_GET_INFO` (`0x2080_852e`, 528 B) for NVML.
+/// Zeroes the header and `coolers[0]` entry before writing `coolerMask` at `+0x00` and `+0x08`
+/// (verified from `libnvidia-ml.so.580.178.04`).
+pub fn encode_fan_cooler_info(params: &mut [u8], cooler_mask: u32) -> bool {
+    if params.len() < LEN_FAN_COOLER_GET_INFO {
+        return false;
+    }
+    crate::le::idx::zero(&mut params[..0x40]);
+    wr32(params, 0x00, cooler_mask);
+    wr32(params, 0x04, 0);
+    // NVML 580.178.04 reads `coolerMask` at `+0x08` (`mov -0x238(%rbp),%eax` from `-0x240(%rbp)`).
+    wr32(params, 0x08, cooler_mask);
+    true
+}
+
+/// Encodes `NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS` (`0x2080_852f`, 776 B) for NVML.
+///
+/// Layout verified from `libnvidia-ml.so.580.178.04`:
+/// - `+0x00`: `coolerMask` (`0x1` = cooler 0 present)
+/// - `+0x0c`: `coolers[0].rpmCurr` (u32 RPM)
+/// - `+0x10`: `coolers[0].levelMin` (UFXP16.16, `0`)
+/// - `+0x14`: `coolers[0].levelMax` (UFXP16.16, `0x10000` = 100%)
+/// - `+0x18`: `coolers[0].levelCurrent` (UFXP16.16, `0..=0x10000`)
+///
+/// Zeroes header + `coolers[0]` (`0x00..0x3c`) so dirty caller buffers never leak stale fields.
+pub fn encode_fan_cooler_status(params: &mut [u8], rpm: Option<u32>, pwm_u8: Option<u8>) -> bool {
+    if params.len() < LEN_FAN_COOLER_GET_STATUS {
+        return false;
+    }
+    let rpm_val = rpm.unwrap_or(0);
+    let level_fxp = match pwm_u8 {
+        Some(p) => pwm_u8_to_fxp16_16(p),
+        None => 0,
+    };
+    crate::le::idx::zero(&mut params[..0x3c]);
+    wr32(params, 0x00, 0x1);
+    wr32(params, 0x04, 0x1);
+    wr32(params, 0x08, 0);
+    wr32(params, 0x0c, rpm_val);
+    wr32(params, 0x10, 0);
+    wr32(params, 0x14, 0x1_0000);
+    wr32(params, 0x18, level_fxp);
+    wr32(params, 0x1c, level_fxp);
+    true
+}
+
 /// C-ABI telemetry snapshot shared between Rust GSP-RM polling and `hwmon_adapter.c`.
 /// Must stay layout-identical to `struct nv_rs_hwmon_sample` in `hwmon_adapter.h` (128 bytes: past that, a copy or a
 /// zeroing of it becomes a `memcpy`/`memset` call, which the kernel object must not make).
@@ -1923,5 +1985,32 @@ mod tests {
         assert_eq!(filtered.temp_mc, 64_500);
         assert_eq!(filtered.temp_hotspot_mc, 0);
         assert_eq!(filtered.temp_mem_mc, 86_000);
+    }
+
+    #[test]
+    fn fan_cooler_nvml_encoding_and_pwm_roundtrip() {
+        let mut info = vec![0xaau8; LEN_FAN_COOLER_GET_INFO];
+        assert!(encode_fan_cooler_info(&mut info, 0x1));
+        assert_eq!(rd32(&info, 0x00), Some(0x1));
+        assert_eq!(rd32(&info, 0x04), Some(0));
+        assert_eq!(rd32(&info, 0x08), Some(0x1));
+
+        let mut st = vec![0xaau8; LEN_FAN_COOLER_GET_STATUS];
+        assert!(encode_fan_cooler_status(&mut st, Some(1650), Some(140))); // ~55%
+        assert_eq!(rd32(&st, 0x00), Some(0x1));
+        assert_eq!(rd32(&st, 0x08), Some(0));
+        assert_eq!(rd32(&st, 0x0c), Some(1650));
+        assert_eq!(rd32(&st, 0x10), Some(0));
+        assert_eq!(rd32(&st, 0x14), Some(0x1_0000));
+        let fxp = rd32(&st, 0x18).unwrap();
+        let nvml_pct = ((fxp * 100) >> 16) + (((fxp * 100) >> 15) & 1);
+        assert_eq!(nvml_pct, 55);
+
+        for p in 0..=255u8 {
+            assert_eq!(
+                crate::gpu::fan_cooler::fxp16_to_hwmon_pwm(pwm_u8_to_fxp16_16(p)),
+                u32::from(p)
+            );
+        }
     }
 }
