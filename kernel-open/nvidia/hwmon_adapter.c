@@ -59,6 +59,8 @@
  * healthy producer is never rejected; a stopped one still is. */
 #define NV_RS_HWMON_OBSERVE_MAX_MS 500u
 #define NV_RS_HWMON_PIN_MAX_AGE_MS    2000u
+#define NV_RS_HWMON_EXT_FAN_TTL_MIN_MS 1000u
+#define NV_RS_HWMON_FAN_RPM_MAX 30000
 #define NV_RS_HWMON_LIVE_MASK                                             \
     (NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_TEMP_HOTSPOT |            \
      NV_RS_HWMON_VALID_TEMP_MEM | NV_RS_HWMON_VALID_POWER |               \
@@ -107,6 +109,11 @@ static unsigned int hwmon_poll_ms = 500;
 module_param(hwmon_poll_ms, uint, 0644);
 MODULE_PARM_DESC(hwmon_poll_ms,
                  "Minimum interval (ms) between active GSP-RM hwmon polls on sysfs read (default 500, 0 = passive mirror only; intervals above the 2 s served-age bound can return -ENODATA between polls once cached samples expire - freshness is never extended to bridge the gap). A GPU served from its RUSD buffer (GMCAPI releases) is read by its own observer at least every 500 ms while this is not 0. This controls host-side reads only: GSP-RM is asked to collect the hwmon sections into the buffer when the buffer is linked, whatever this is. After the provider was unavailable (e.g. a GSP-RM restart) the observer resumes with the next sysfs read");
+
+static unsigned int hwmon_ext_fan_ttl_ms = 10000;
+module_param(hwmon_ext_fan_ttl_ms, uint, 0644);
+MODULE_PARM_DESC(hwmon_ext_fan_ttl_ms,
+                 "Freshness TTL (ms) for externally fed motherboard cooling-fan telemetry written to ext_fan_rpm/ext_fan_pct (default 10000)");
 
 static unsigned int hwmon_12vhpwr_pins;
 static int nv_rs_hwmon_12vhpwr_pins_set(const char *val, const struct kernel_param *kp)
@@ -189,12 +196,14 @@ struct nv_rs_hwmon_slot {
     atomic_t gpu_util_pct;
     atomic_t mem_util_pct;
     atomic_t pstate;
-    /* Live fan channels updated via nv_rs_hwmon_update_fan() (outside 128-byte HwmonSample). */
+    /* Live fan channels updated via nv_rs_hwmon_update_fan() or sysfs ext_fan_* (outside 128-byte HwmonSample). */
     atomic_t fan_valid_mask;
     atomic_t fan_pwm;
     atomic_t fan_rpm;
     unsigned long fan_pwm_stamp;
     unsigned long fan_rpm_stamp;
+    bool ext_fan_pwm_active;
+    bool ext_fan_rpm_active;
     /* The provider measures the limits at every poll
      * (NV_RS_HWMON_VALID_LIMITS_LIVE, the RUSD one). Static limit
      * providers leave this false. */
@@ -1060,6 +1069,29 @@ static int nv_rs_hwmon_read_limit(struct nv_rs_hwmon_slot *slot, u32 bit,
     return 0;
 }
 
+static unsigned long nv_rs_hwmon_ext_fan_ttl_jiffies(void)
+{
+    unsigned int ttl_ms = READ_ONCE(hwmon_ext_fan_ttl_ms);
+
+    if (ttl_ms < NV_RS_HWMON_EXT_FAN_TTL_MIN_MS)
+        ttl_ms = NV_RS_HWMON_EXT_FAN_TTL_MIN_MS;
+    if (ttl_ms > NV_RS_HWMON_POLL_MAX_MS)
+        ttl_ms = NV_RS_HWMON_POLL_MAX_MS;
+    return msecs_to_jiffies(ttl_ms);
+}
+
+static bool nv_rs_hwmon_fan_fresh(const struct nv_rs_hwmon_slot *slot,
+                                  u32 bit,
+                                  unsigned long stamp)
+{
+    unsigned long ttl =
+        ((bit == NV_RS_HWMON_FAN_VALID_PWM && slot->ext_fan_pwm_active) ||
+         (bit == NV_RS_HWMON_FAN_VALID_RPM && slot->ext_fan_rpm_active))
+            ? nv_rs_hwmon_ext_fan_ttl_jiffies()
+            : msecs_to_jiffies(NV_RS_HWMON_MIRROR_MAX_AGE_MS);
+    return (unsigned long)(jiffies - stamp) < ttl;
+}
+
 static int nv_rs_hwmon_read_fan(struct nv_rs_hwmon_slot *slot,
                                 u32 bit,
                                 long *val)
@@ -1084,13 +1116,13 @@ static int nv_rs_hwmon_read_fan(struct nv_rs_hwmon_slot *slot,
         stamp = slot->fan_rpm_stamp;
         value = atomic_read(&slot->fan_rpm);
     }
-    /* Fan channels arrive only via the direct publisher nv_rs_hwmon_update_fan()
-     * (never via active read-time polling), so always bound freshness by the
-     * mirror TTL rather than the hwmon_poll_ms-derived active-poll window. */
-    if (!(mask & bit) ||
-        (unsigned long)(jiffies - stamp) >= msecs_to_jiffies(NV_RS_HWMON_MIRROR_MAX_AGE_MS)) {
+    if (!(mask & bit) || !nv_rs_hwmon_fan_fresh(slot, bit, stamp)) {
         if (mask & bit)
             atomic_andnot(bit, &slot->fan_valid_mask);
+        if (bit == NV_RS_HWMON_FAN_VALID_PWM)
+            slot->ext_fan_pwm_active = false;
+        else
+            slot->ext_fan_rpm_active = false;
         spin_unlock_irqrestore(&slot->sample_lock, flags);
         return -ENODATA;
     }
@@ -1374,12 +1406,123 @@ static ssize_t pstate_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(pstate);
 
+static void nv_rs_hwmon_set_ext_fan(struct nv_rs_hwmon_slot *slot,
+                                    bool is_pwm,
+                                    int value)
+{
+    unsigned long flags;
+    u32 bit = is_pwm ? NV_RS_HWMON_FAN_VALID_PWM : NV_RS_HWMON_FAN_VALID_RPM;
+
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (!READ_ONCE(slot->removing)) {
+        if (value < 0) {
+            if (is_pwm)
+                slot->ext_fan_pwm_active = false;
+            else
+                slot->ext_fan_rpm_active = false;
+            atomic_andnot(bit, &slot->fan_valid_mask);
+        } else {
+            if (is_pwm) {
+                slot->ext_fan_pwm_active = true;
+                atomic_set(&slot->fan_pwm, value);
+                slot->fan_pwm_stamp = jiffies;
+            } else {
+                slot->ext_fan_rpm_active = true;
+                atomic_set(&slot->fan_rpm, value);
+                slot->fan_rpm_stamp = jiffies;
+            }
+            atomic_or((int)bit, &slot->fan_valid_mask);
+        }
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
+static ssize_t ext_fan_rpm_show(struct device *dev,
+                                struct device_attribute *attr,
+                                char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    long v;
+    int rc;
+    (void)attr;
+
+    if (!slot)
+        return -EINVAL;
+    rc = nv_rs_hwmon_read_fan(slot, NV_RS_HWMON_FAN_VALID_RPM, &v);
+    if (rc)
+        return rc;
+    return sysfs_emit(buf, "%ld\n", v);
+}
+
+static ssize_t ext_fan_rpm_store(struct device *dev,
+                                 struct device_attribute *attr,
+                                 const char *buf,
+                                 size_t count)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    int rpm;
+    int rc;
+    (void)attr;
+
+    if (!slot)
+        return -EINVAL;
+    rc = kstrtoint(buf, 10, &rpm);
+    if (rc)
+        return rc;
+    if (rpm < -1 || rpm > NV_RS_HWMON_FAN_RPM_MAX)
+        return -EINVAL;
+    nv_rs_hwmon_set_ext_fan(slot, false, rpm);
+    return (ssize_t)count;
+}
+static DEVICE_ATTR_RW(ext_fan_rpm);
+
+static ssize_t ext_fan_pct_show(struct device *dev,
+                                struct device_attribute *attr,
+                                char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    long v;
+    int rc;
+    (void)attr;
+
+    if (!slot)
+        return -EINVAL;
+    rc = nv_rs_hwmon_read_fan(slot, NV_RS_HWMON_FAN_VALID_PWM, &v);
+    if (rc)
+        return rc;
+    return sysfs_emit(buf, "%ld\n", (v * 100 + 127) / 255);
+}
+
+static ssize_t ext_fan_pct_store(struct device *dev,
+                                 struct device_attribute *attr,
+                                 const char *buf,
+                                 size_t count)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    int pct;
+    int rc;
+    (void)attr;
+
+    if (!slot)
+        return -EINVAL;
+    rc = kstrtoint(buf, 10, &pct);
+    if (rc)
+        return rc;
+    if (pct < -1 || pct > 100)
+        return -EINVAL;
+    nv_rs_hwmon_set_ext_fan(slot, true, pct < 0 ? -1 : (pct * 255 + 50) / 100);
+    return (ssize_t)count;
+}
+static DEVICE_ATTR_RW(ext_fan_pct);
+
 static struct attribute *nv_rs_hwmon_extra_attrs[] = {
     &dev_attr_gpc_clock_mhz.attr,
     &dev_attr_mem_clock_mhz.attr,
     &dev_attr_gpu_util_pct.attr,
     &dev_attr_mem_util_pct.attr,
     &dev_attr_pstate.attr,
+    &dev_attr_ext_fan_rpm.attr,
+    &dev_attr_ext_fan_pct.attr,
     NULL,
 };
 ATTRIBUTE_GROUPS(nv_rs_hwmon_extra);
@@ -1454,6 +1597,8 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
         atomic_set(&slot->fan_rpm, 0);
         slot->fan_pwm_stamp = 0;
         slot->fan_rpm_stamp = 0;
+        slot->ext_fan_pwm_active = false;
+        slot->ext_fan_rpm_active = false;
         slot->limits_live = false;
         slot->limits_live_bits = 0;
         slot->limits_stamp = 0;
@@ -1625,13 +1770,16 @@ static void nv_rs_hwmon_update_fan_channel(struct nv_rs_hwmon_slot *slot,
                                            u32 max_val,
                                            atomic_t *dst,
                                            unsigned long *stamp,
+                                           bool *ext_active,
                                            unsigned long now)
 {
     if (fan_mask & bit) {
         atomic_set(dst, (int)min_t(u32, value, max_val));
         *stamp = now;
+        *ext_active = false;
         atomic_or(bit, &slot->fan_valid_mask);
     } else {
+        *ext_active = false;
         atomic_andnot(bit, &slot->fan_valid_mask);
         atomic_set(dst, 0);
     }
@@ -1656,11 +1804,51 @@ void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)
     now = jiffies;
     nv_rs_hwmon_update_fan_channel(slot, fan_mask, NV_RS_HWMON_FAN_VALID_PWM,
                                    pwm_0_255, 255u, &slot->fan_pwm,
-                                   &slot->fan_pwm_stamp, now);
+                                   &slot->fan_pwm_stamp, &slot->ext_fan_pwm_active, now);
     nv_rs_hwmon_update_fan_channel(slot, fan_mask, NV_RS_HWMON_FAN_VALID_RPM,
                                    rpm, (u32)INT_MAX, &slot->fan_rpm,
-                                   &slot->fan_rpm_stamp, now);
+                                   &slot->fan_rpm_stamp, &slot->ext_fan_rpm_active, now);
     spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
+u32 nv_rs_hwmon_get_fan(u32 gpu_id, u32 *out_rpm, u32 *out_pwm)
+{
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot;
+    u32 mask;
+    u32 ret = 0;
+
+    if (out_rpm)
+        *out_rpm = 0;
+    if (out_pwm)
+        *out_pwm = 0;
+
+    slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
+    if (!slot)
+        return 0;
+    mask = (u32)atomic_read(&slot->fan_valid_mask);
+    if (mask & NV_RS_HWMON_FAN_VALID_RPM) {
+        if (nv_rs_hwmon_fan_fresh(slot, NV_RS_HWMON_FAN_VALID_RPM, slot->fan_rpm_stamp)) {
+            if (out_rpm)
+                *out_rpm = (u32)atomic_read(&slot->fan_rpm);
+            ret |= NV_RS_HWMON_FAN_VALID_RPM;
+        } else {
+            atomic_andnot(NV_RS_HWMON_FAN_VALID_RPM, &slot->fan_valid_mask);
+            slot->ext_fan_rpm_active = false;
+        }
+    }
+    if (mask & NV_RS_HWMON_FAN_VALID_PWM) {
+        if (nv_rs_hwmon_fan_fresh(slot, NV_RS_HWMON_FAN_VALID_PWM, slot->fan_pwm_stamp)) {
+            if (out_pwm)
+                *out_pwm = (u32)atomic_read(&slot->fan_pwm);
+            ret |= NV_RS_HWMON_FAN_VALID_PWM;
+        } else {
+            atomic_andnot(NV_RS_HWMON_FAN_VALID_PWM, &slot->fan_valid_mask);
+            slot->ext_fan_pwm_active = false;
+        }
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    return ret;
 }
 
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
@@ -1828,6 +2016,16 @@ void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)
 {
     (void)gpu_id; (void)fan_mask; (void)pwm_0_255; (void)rpm;
+}
+
+u32 nv_rs_hwmon_get_fan(u32 gpu_id, u32 *out_rpm, u32 *out_pwm)
+{
+    (void)gpu_id;
+    if (out_rpm)
+        *out_rpm = 0;
+    if (out_pwm)
+        *out_pwm = 0;
+    return 0;
 }
 
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
